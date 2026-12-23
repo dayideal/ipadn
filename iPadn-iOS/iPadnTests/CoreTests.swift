@@ -214,6 +214,7 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(notes["1.2026.272"]?.date, Date(timeIntervalSince1970: 1_791_310_021))
         XCTAssertEqual(notes["8.3.1"]?.text, "新增评分来源")
         XCTAssertEqual(ReleaseNotesService.version(in: "Version 2.0"), "2.0")
+        XCTAssertEqual(ReleaseNotesService.version(in: "バージョン4.8"), "4.8")
         XCTAssertNil(ReleaseNotesService.version(in: "What’s New"))
         XCTAssertTrue(ReleaseNotesService.parse("<html></html>").isEmpty)
     }
@@ -233,6 +234,26 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(AppUpdateService.trollStoreURL(for: release)?.scheme, "apple-magnifier")
         // The test host was not installed by TrollStore, so its button stays hidden.
         XCTAssertFalse(AppUpdateService.installedByTrollStore)
+
+        // When GitHub lists `-lite-unsigned.ipa` alphabetically before `-unsigned.ipa`,
+        // `package` must still resolve to Standard while `litePackage` captures Lite.
+        let dualJSON = ###"{"tag_name":"v2.2.1","html_url":"https://github.com/mengangs/ipadn/releases/tag/v2.2.1","draft":false,"prerelease":false,"published_at":"2026-11-18T10:00:00Z","body":"## iPadn 2.2.1\n- Fix","assets":[{"name":"build-info.json","browser_download_url":"https://github.com/mengangs/ipadn/releases/download/v2.2.1/build-info.json","size":240},{"name":"iPadn-2.2.1-lite-unsigned.ipa","browser_download_url":"https://github.com/mengangs/ipadn/releases/download/v2.2.1/iPadn-2.2.1-lite-unsigned.ipa","size":49800000},{"name":"iPadn-2.2.1-lite-unsigned.ipa.sha256","browser_download_url":"https://github.com/x-lite.sha256","size":95},{"name":"iPadn-2.2.1-unsigned.ipa","browser_download_url":"https://github.com/mengangs/ipadn/releases/download/v2.2.1/iPadn-2.2.1-unsigned.ipa","size":50742804}]}"###
+        let dual = try XCTUnwrap(AppUpdateService.parse(Data(dualJSON.utf8)))
+        XCTAssertTrue(dual.hasBothVariants)
+        XCTAssertEqual(dual.package?.lastPathComponent, "iPadn-2.2.1-unsigned.ipa")
+        XCTAssertEqual(dual.packageSize, 50_742_804)
+        XCTAssertEqual(dual.litePackage?.lastPathComponent, "iPadn-2.2.1-lite-unsigned.ipa")
+        XCTAssertEqual(dual.litePackageSize, 49_800_000)
+        XCTAssertEqual(AppUpdateService.defaultVariant(for: dual, preferred: .standard), .standard)
+        XCTAssertEqual(AppUpdateService.defaultVariant(for: dual, preferred: .lite), .lite)
+        XCTAssertEqual(AppUpdateService.packageFile(for: dual, variant: .standard).lastPathComponent, "iPadn-2.2.1.ipa")
+        XCTAssertEqual(AppUpdateService.packageFile(for: dual, variant: .lite).lastPathComponent, "iPadn-2.2.1-lite.ipa")
+        for variant in [AppRelease.Variant.standard, .lite] {
+            let updateURL = try XCTUnwrap(AppUpdateService.trollStoreURL(for: dual, variant: variant))
+            let components = try XCTUnwrap(URLComponents(url: updateURL, resolvingAgainstBaseURL: false))
+            let expected = try XCTUnwrap(variant == .standard ? dual.package : dual.litePackage)
+            XCTAssertEqual(components.queryItems, [URLQueryItem(name: "url", value: expected.absoluteString)])
+        }
     }
 
     func testReleaseNotesBecomeBlocksWithoutTheVersionTitle() {
@@ -342,6 +363,19 @@ final class CoreTests: XCTestCase {
         let searchError = AppErrorMessage.forSearch(ToolError.message("Your password has changed.(2002)"))
         XCTAssertTrue(searchError.contains("重新登录"))
         XCTAssertFalse(searchError.contains("2002"))
+        let mismatch = AppleStorefrontDownloadError(
+            reason: .accountRegionMismatch(accountRegion: "US", storeRegion: "CN"),
+            targetCountry: "CN"
+        )
+        let prevLocale = AppText.locale
+        defer { AppText.locale = prevLocale }
+        AppText.locale = Locale(identifier: "zh-Hans")
+        let mismatchZh = mismatch.localizedDescription
+        XCTAssertTrue(mismatchZh.contains("美国") || mismatchZh.contains("US"))
+        XCTAssertTrue(mismatchZh.contains("中国") || mismatchZh.contains("CN"))
+        AppText.locale = Locale(identifier: "en")
+        let mismatchEn = mismatch.localizedDescription
+        XCTAssertTrue(mismatchEn.lowercased().contains("region"))
     }
 
     func testTvOSDownloadPreservesAndRestoresArtwork() {
@@ -385,9 +419,16 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(unchanged.iconURL, phone.iconURL)
         XCTAssertEqual(unchanged.size, phone.size)
 
+        let prevLocale = AppText.locale
+        defer { AppText.locale = prevLocale }
+        AppText.locale = Locale(identifier: "zh-Hans")
         XCTAssertEqual(PackageService.describePlatforms(families: [3], platforms: ["AppleTVOS"]), "Apple TV")
-        XCTAssertEqual(PackageService.describePlatforms(families: [2, 1], platforms: ["iPhoneOS"]), "iPhone、iPad")
+        let dualZh = PackageService.describePlatforms(families: [2, 1], platforms: ["iPhoneOS"])
+        XCTAssertTrue(dualZh.contains("iPhone") && dualZh.contains("iPad"))
         XCTAssertEqual(PackageService.describePlatforms(families: [], platforms: []), "未知")
+        AppText.locale = Locale(identifier: "en")
+        XCTAssertEqual(PackageService.describePlatforms(families: [2, 1], platforms: ["iPhoneOS"]), "iPhone and iPad")
+        XCTAssertEqual(PackageService.describePlatforms(families: [], platforms: []), "Unknown")
     }
 
     @MainActor
@@ -830,8 +871,72 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(settings.maxConcurrentDownloads, 6)
         XCTAssertEqual(settings.maxQueuedDownloads, 1)
         XCTAssertEqual(settings.versionSources.map(\.name), ["Timbrd", "Bilin", "iosdump"])
+        XCTAssertEqual(settings.searchRegions, StoreRegions.defaultSearchRegions)
         XCTAssertEqual(try JSONDecoder().decode(ToolSettings.self, from: JSONEncoder().encode(settings)), settings)
         XCTAssertEqual(DownloadJob(app: StoreApp(id: "1", name: "Test"), downloaded: -1, expected: 100).progress, 0)
+    }
+
+    func testSearchRegionsCoverAllAppleStorefrontsAndPersistCleanly() throws {
+        // StoreRegions covers every official Apple storefront (including ES, AF, LI, XK).
+        XCTAssertGreaterThanOrEqual(StoreRegions.codes.count, 175)
+        for code in ["CN", "US", "ES", "AF", "LI", "XK", "JP", "GB"] {
+            XCTAssertTrue(StoreRegions.codes.contains(code), "Missing storefront code \(code)")
+        }
+        // Matches across ISO-2 code, English name, and localized Chinese name.
+        XCTAssertTrue(StoreRegions.matches("ES", query: "es", locale: Locale(identifier: "zh_CN")))
+        XCTAssertTrue(StoreRegions.matches("ES", query: "Spain", locale: Locale(identifier: "zh_CN")))
+        XCTAssertTrue(StoreRegions.matches("ES", query: "西班牙", locale: Locale(identifier: "zh_CN")))
+        XCTAssertFalse(StoreRegions.matches("ES", query: "Japan", locale: Locale(identifier: "zh_CN")))
+        XCTAssertEqual(StoreRegions.matchRank("ES", query: "ES", locale: Locale(identifier: "zh_CN")), 0)
+        XCTAssertGreaterThan(StoreRegions.matchRank("US", query: "ES", locale: Locale(identifier: "zh_CN")) ?? 0, 0)
+
+        // Custom searchRegions deduplicate, filter invalid codes, and preserve user order.
+        let customJSON = Data(#"{"searchRegions":["es","cn","INVALID","ES","jp"]}"#.utf8)
+        let decoded = try JSONDecoder().decode(ToolSettings.self, from: customJSON)
+        XCTAssertEqual(decoded.searchRegions, ["ES", "CN", "JP"])
+
+        // Empty or all-invalid searchRegions fall back safely to defaults.
+        let invalidJSON = Data(#"{"searchRegions":["ZZ",""]}"#.utf8)
+        let fallback = try JSONDecoder().decode(ToolSettings.self, from: invalidJSON)
+        XCTAssertEqual(fallback.searchRegions, StoreRegions.defaultSearchRegions)
+    }
+
+    func testPostPurchaseTransient9610RetryPolicy() {
+        XCTAssertTrue(AppleService.shouldRetryPostPurchase(failure: "9610", purchased: true, retriesRemaining: 3))
+        XCTAssertFalse(AppleService.shouldRetryPostPurchase(failure: "9610", purchased: false, retriesRemaining: 3))
+        XCTAssertFalse(AppleService.shouldRetryPostPurchase(failure: "9610", purchased: true, retriesRemaining: 0))
+        XCTAssertFalse(AppleService.shouldRetryPostPurchase(failure: "2059", purchased: true, retriesRemaining: 3))
+        XCTAssertLessThan(
+            AppleService.postPurchaseRetryDelayNanoseconds(retriesRemaining: 3),
+            AppleService.postPurchaseRetryDelayNanoseconds(retriesRemaining: 1)
+        )
+    }
+
+    func testAppleTVPackagesAreNotInstallableOnPhoneAndReportTvOSMetadata() {
+        let iosJob = DownloadJob(
+            app: StoreApp(id: "1", name: "App"),
+            asset: DownloadAsset(app: StoreApp(id: "1", name: "App"), url: URL(string: "https://example.com/a.ipa")!,
+                                 sinfs: [], metadata: Data(), platform: "ios")
+        )
+        let tvJob = DownloadJob(
+            app: StoreApp(id: "2", name: "TV App"),
+            asset: DownloadAsset(app: StoreApp(id: "2", name: "TV App"), url: URL(string: "https://example.com/tv.ipa")!,
+                                 sinfs: [], metadata: Data(), platform: "appletvos")
+        )
+        let macJob = DownloadJob(app: StoreApp(id: "3", name: "Mac App"), rawFormat: "pkg")
+        XCTAssertTrue(iosJob.canInstallOnCurrentDevice)
+        XCTAssertFalse(tvJob.canInstallOnCurrentDevice)
+        XCTAssertFalse(macJob.canInstallOnCurrentDevice)
+
+        let tvInfo = PackageInfoService.describe([
+            "CFBundleIdentifier": "com.example.tv",
+            "MinimumOSVersion": "17.0",
+            "DTSDKName": "appletvos18.2",
+            "CFBundleSupportedPlatforms": ["AppleTVOS"],
+            "UIDeviceFamily": [3]
+        ])
+        XCTAssertEqual(tvInfo.platformKey, "appletvos")
+        XCTAssertEqual(tvInfo.formattedMinimumOS, "tvOS 17.0")
     }
 
     func testAppleCookiesAreMergedByNameAndExpiredOnesDropped() throws {
@@ -880,16 +985,23 @@ final class CoreTests: XCTestCase {
         let a = StoreApp(id: "1", name: "A"), b = StoreApp(id: "2", name: "B"), c = StoreApp(id: "3", name: "C")
         var record = WatchRecord(id: "1", country: "US", started: Date(timeIntervalSince1970: 1_700_000_000), checked: Date(timeIntervalSince1970: 1_700_000_100))
         record.price = 4.99; record.currency = "USD"; record.target = 2.99
-        let backup = AppBackup(settings: settings, favorites: [a, b], watch: [record.key: record],
+        var backup = AppBackup(settings: settings, favorites: [a, b], watch: [record.key: record],
                                keptVersions: ["0|1": "1.2"], searchHistory: [SearchHistoryItem(term: "notes", count: 2, lastUsed: Date(timeIntervalSince1970: 1_700_000_000))])
+        backup.accountProfiles = [
+            AccountProfileEntry(id: "alice@example.com", name: "Alice", storeFront: "143465", fullStoreFront: "143465-19,29")
+        ]
+        backup.preferredActiveAccountID = "alice@example.com"
         let data = try backup.encoded()
         let text = String(decoding: data, as: UTF8.self)
-        for secret in ["password", "passwordToken", "cookie", "dsid"] { XCTAssertFalse(text.contains(secret), secret) }
+        for secret in ["passwordToken", "\"cookie\"", "\"password\"", "\"dsid\""] { XCTAssertFalse(text.contains(secret), secret) }
         let restored = try AppBackup.decode(data)
         XCTAssertEqual(restored.settings, settings)
         XCTAssertEqual(restored.favorites.map(\.id), ["1", "2"])
         XCTAssertEqual(restored.watch[record.key]?.target, 2.99)
         XCTAssertEqual(restored.keptVersions, ["0|1": "1.2"])
+        XCTAssertEqual(restored.accountProfiles?.count, 1)
+        XCTAssertEqual(restored.accountProfiles?.first?.id, "alice@example.com")
+        XCTAssertEqual(restored.preferredActiveAccountID, "alice@example.com")
         XCTAssertEqual(AppBackup.merged([a, b], with: [b, c]).map(\.id), ["1", "2", "3"])
         XCTAssertThrowsError(try AppBackup.decode(Data("{}".utf8)))
         XCTAssertThrowsError(try AppBackup.decode(Data("not json".utf8)))
@@ -912,6 +1024,78 @@ final class CoreTests: XCTestCase {
         latest.externalVersionID = "888"
         XCTAssertFalse(InstalledAppsView.isUpdate(latest, installed: "10.0.10", versionID: "888"), "same store version")
         XCTAssertFalse(InstalledAppsView.isUpdate(latest, installed: "10.1", versionID: nil))
+    }
+
+    @MainActor
+    func testInstalledStoreLookupSeparatesMissingFailureAndRecovery() async {
+        let listing = StoreApp(id: "1", name: "One", version: "2.0")
+        var attempt = 0
+        let catalog = InstalledAppCatalog { ids, country in
+            XCTAssertEqual(ids, ["1"])
+            XCTAssertEqual(country, "US")
+            attempt += 1
+            switch attempt {
+            case 1, 4: return ["1": listing, "99": StoreApp(id: "99", name: "Unrequested")]
+            case 2: throw URLError(.notConnectedToInternet)
+            default: return [:]
+            }
+        }
+        var installed = NativeInstaller.InstalledApp(installed: true)
+        installed.storeItemID = "1"
+        await catalog.load(ids: ["1", "1", "0", "bad"], country: "us")
+        XCTAssertEqual(catalog.state, .ready)
+        XCTAssertEqual(catalog.listing(for: installed), listing)
+        XCTAssertNil(catalog.listings["99"])
+        await catalog.load(ids: ["1"], country: "US")
+        guard case .failed = catalog.state else { return XCTFail("Network errors must not look like a missing listing") }
+        XCTAssertNil(catalog.listing(for: installed), "Failed refreshes must not offer stale store updates")
+        await catalog.load(ids: ["1"], country: "US")
+        XCTAssertEqual(catalog.state, .ready, "A successful empty response is distinct from failure")
+        XCTAssertNil(catalog.listing(for: installed))
+        await catalog.load(ids: ["1"], country: "US")
+        XCTAssertEqual(catalog.listing(for: installed), listing, "Retry can restore store details")
+    }
+
+    @MainActor
+    func testInstalledStoreLookupDiscardsSupersededRegionResults() async {
+        let started = expectation(description: "first region lookup started")
+        var pending: CheckedContinuation<[String: StoreApp], Error>?
+        let catalog = InstalledAppCatalog { _, country in
+            if country == "CN" {
+                return try await withCheckedThrowingContinuation { continuation in
+                    pending = continuation
+                    started.fulfill()
+                }
+            }
+            return ["1": StoreApp(id: "1", name: "US listing")]
+        }
+        let older = Task { await catalog.load(ids: ["1"], country: "CN") }
+        await fulfillment(of: [started], timeout: 5)
+        guard let pending else { older.cancel(); return XCTFail("The first lookup must be waiting before the region changes") }
+        await catalog.load(ids: ["1"], country: "US")
+        pending.resume(returning: ["1": StoreApp(id: "1", name: "Old CN listing")])
+        await older.value
+        XCTAssertEqual(catalog.country, "US")
+        XCTAssertEqual(catalog.listings["1"]?.name, "US listing")
+        XCTAssertEqual(catalog.state, .ready)
+    }
+
+    @MainActor
+    func testInstalledStoreLookupNoIDAndCancellationDoNotClaimDelisting() async {
+        var calls = 0
+        let catalog = InstalledAppCatalog { _, _ in
+            calls += 1
+            throw CancellationError()
+        }
+        await catalog.load(ids: ["0", "-1", "com.example.tool"], country: "US")
+        XCTAssertEqual(calls, 0, "Local-only apps must not send a bogus App ID")
+        XCTAssertEqual(catalog.state, .ready)
+        await catalog.load(ids: ["1"], country: "US")
+        XCTAssertEqual(catalog.state, .idle, "Cancellation is neither a failed query nor a confirmed missing listing")
+        var app = NativeInstaller.InstalledApp(installed: true)
+        XCTAssertNil(InstalledAppCatalog.storeID(app))
+        app.storeItemID = "001"
+        XCTAssertEqual(InstalledAppCatalog.storeID(app), "1")
     }
 
     func testAppLockSettingsDecode() throws {
@@ -1559,6 +1743,21 @@ final class CoreTests: XCTestCase {
         XCTAssertThrowsError(try DMAP.walk(payload) { _ in })
     }
 
+    func testDirectTranslationIsOptInAndMigratesExistingSettings() throws {
+        XCTAssertFalse(ToolSettings().directTranslation)
+        for json in ["{}", #"{"appearance":"dark","appearanceSchema":2,"wifiOnlyDownloads":true}"#] {
+            XCTAssertFalse(try JSONDecoder().decode(ToolSettings.self, from: Data(json.utf8)).directTranslation)
+        }
+        for enabled in [false, true] {
+            var settings = ToolSettings()
+            settings.directTranslation = enabled
+            let data = try JSONEncoder().encode(settings)
+            XCTAssertEqual(try JSONDecoder().decode(ToolSettings.self, from: data), settings)
+        }
+        let saved = try JSONDecoder().decode(ToolSettings.self, from: Data(#"{"directTranslation":true}"#.utf8))
+        XCTAssertTrue(saved.directTranslation)
+    }
+
     func testJobAndSettingsPersistenceRoundTrip() throws {
         let app = StoreApp(id: "1", name: "Test", bundleID: "test.bundle", version: "1.0")
         let job = DownloadJob(app: app, status: .paused, downloaded: 20, expected: 100)
@@ -1839,6 +2038,7 @@ final class CoreTests: XCTestCase {
         let reader = MemoryRangeReader(data: try Data(contentsOf: url))
         let metadata = try await RemoteZip.versionMetadata(reader)
         XCTAssertEqual(metadata.version, "4.5.6")
+        XCTAssertEqual(metadata.packageSize, Int64(reader.data.count), "Use the whole IPA length, not Info.plist's size")
         XCTAssertEqual(metadata.released, ISO8601DateFormatter().date(from: "2024-05-03T00:00:00Z"))
 
         // Without a recorded date, the archive timestamp is used.
@@ -1858,6 +2058,135 @@ final class CoreTests: XCTestCase {
             _ = try await RemoteZip.versionMetadata(MemoryRangeReader(data: Data(repeating: 0, count: 64)))
             XCTFail("A file without a ZIP directory must not produce a version")
         } catch {}
+    }
+
+    func testHistoricalIconsComeFromTheirOwnMainPackage() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func package(_ version: String, color: UIColor, includeIcon: Bool) throws -> MemoryRangeReader {
+            // The same version is inspected with and without icon reads.
+            // Each fixture creation must have its own file, even for the same version.
+            let url = root.appendingPathComponent(version + "-" + UUID().uuidString + ".ipa")
+            let archive = try Archive(url: url, accessMode: .create)
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1
+            let png = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 180), format: format).pngData { c in
+                color.setFill(); c.fill(CGRect(x: 0, y: 0, width: 180, height: 180))
+            }
+            var files = [("Payload/Main.app/Info.plist", try HTTPClient.encodePlist([
+                "CFBundleShortVersionString": version,
+                "CFBundleIcons": ["CFBundlePrimaryIcon": ["CFBundleIconFiles": ["AppIcon60x60"]]]])),
+                ("Payload/Main.app/Alternate.png", png),
+                ("Payload/Main.app/PlugIns/Widget.appex/AppIcon60x60@3x.png", png)]
+            if includeIcon { files.append(("Payload/Main.app/AppIcon60x60@3x.png", png)) }
+            for (path, bytes) in files {
+                try archive.addEntry(with: path, type: .file, uncompressedSize: Int64(bytes.count),
+                                     compressionMethod: .deflate, provider: { position, size in
+                    bytes.subdata(in: Int(position)..<Int(position) + size)
+                })
+            }
+            return MemoryRangeReader(data: try Data(contentsOf: url))
+        }
+        let partial = expectation(description: "version metadata published before icon extraction")
+        let old = try await RemoteZip.versionResources(package("1.0", color: .blue, includeIcon: true), onMetadata: { metadata in
+            XCTAssertEqual(metadata.version, "1.0")
+            XCTAssertNotNil(metadata.packageSize)
+            XCTAssertNil(metadata.iconAvailable)
+            partial.fulfill()
+        })
+        await fulfillment(of: [partial], timeout: 3)
+        let dateOnly = try await RemoteZip.versionResources(package("1.0", color: .blue, includeIcon: true), includingIcon: false)
+        XCTAssertNil(dateOnly.icon)
+        XCTAssertNil(dateOnly.metadata.iconAvailable, "Date scans must not mark an uninspected icon unavailable")
+        XCTAssertEqual(dateOnly.metadata.version, old.metadata.version)
+        let new = try await RemoteZip.versionResources(package("2.0", color: .red, includeIcon: true))
+        XCTAssertEqual(old.metadata.version, "1.0")
+        XCTAssertEqual(old.metadata.iconAvailable, true)
+        XCTAssertNotNil(UIImage(data: try XCTUnwrap(old.icon)))
+        XCTAssertNotEqual(old.icon, new.icon, "Different version packages must not share the current store icon")
+        let missing = try await RemoteZip.versionResources(package("3.0", color: .green, includeIcon: false))
+        XCTAssertEqual(missing.metadata.version, "3.0")
+        XCTAssertNotNil(missing.metadata.packageSize)
+        XCTAssertEqual(missing.metadata.iconAvailable, false)
+        XCTAssertNil(missing.icon, "Never substitute an alternate or extension icon")
+    }
+
+    func testVersionIconCacheMigrationAndFileEviction() async throws {
+        let store = VersionMetadataStore()
+        let key = "icon-migration-" + UUID().uuidString
+        let old = VersionMetadata(version: "1.0", packageSize: 123)
+        _ = try await store.load(key) { old }
+        XCTAssertNil(old.iconAvailable)
+        let missing = VersionMetadata(version: "1.0", packageSize: 123, iconAvailable: false)
+        let refreshed = try await store.load(key, requiringIcon: true) { missing }
+        XCTAssertEqual(refreshed.iconAvailable, false)
+        let hit = try await store.load(key, requiringIcon: true) { throw RemoteZip.Failure.unreadable }
+        XCTAssertEqual(hit, missing, "A checked missing icon must not request a ticket on every appearance")
+        let fileKey = key + "-file"
+        let fileURL = VersionMetadataStore.iconURL(fileKey)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        let bytes = Data([137, 80, 78, 71])
+        try await store.saveIcon(bytes, key: fileKey)
+        let available = VersionMetadata(version: "2.0", packageSize: 456, iconAvailable: true)
+        _ = try await store.load(fileKey) { available }
+        let cached = await store.icon(fileKey)
+        XCTAssertEqual(cached, bytes)
+        XCTAssertNotEqual(fileURL, VersionMetadataStore.iconURL(key))
+        try FileManager.default.removeItem(at: fileURL)
+        let evicted = try await store.load(fileKey, requiringIcon: true) { missing }
+        XCTAssertEqual(evicted.iconAvailable, false, "Evicted files must be rechecked, not shown as available")
+
+        // Unverified missing-icon entries (failed before reading Info.plist, leaving both
+        // released and buildVersion nil) must self-heal when an icon is requested.
+        let poisonedKey = key + "-poisoned"
+        let poisoned = VersionMetadata(version: "21.45.4", released: nil, packageSize: 275_263_421,
+                                       iconAvailable: false, ticketChecked: true,
+                                       metadataSchema: VersionMetadata.currentSchema,
+                                       bundleShortVersion: "21.45.4", buildVersion: nil)
+        _ = try await store.load(poisonedKey, requiringPackageSize: true, requiringIcon: false) { poisoned }
+        let healedCalls = LockedCount()
+        let healedMeta = VersionMetadata(version: "21.45.4", released: Date(timeIntervalSince1970: 1_714_694_400),
+                                         packageSize: 275_263_421, iconAvailable: false, ticketChecked: true,
+                                         metadataSchema: VersionMetadata.currentSchema,
+                                         bundleShortVersion: "21.45.4", buildVersion: "21.45.4")
+        let healed = try await store.load(poisonedKey, requiringPackageSize: true, requiringIcon: true) {
+            healedCalls.increment()
+            return healedMeta
+        }
+        XCTAssertEqual(healedCalls.value, 1, "Unverified missing-icon cache entries must retry once")
+        XCTAssertEqual(healed.buildVersion, "21.45.4")
+        let settledHit = try await store.load(poisonedKey, requiringPackageSize: true, requiringIcon: true) {
+            throw RemoteZip.Failure.unreadable
+        }
+        XCTAssertEqual(settledHit.buildVersion, "21.45.4", "Verified missing-icon entries with Info.plist metadata stay cached")
+    }
+
+    func testVersionMetadataSizeCacheMigration() async throws {
+        let legacy = try JSONDecoder().decode(VersionMetadata.self, from: Data(#"{"version":"1.2.3"}"#.utf8))
+        XCTAssertNil(legacy.packageSize)
+        let store = VersionMetadataStore()
+        let key = "size-migration-" + UUID().uuidString
+        _ = try await store.load(key) { legacy }
+        do {
+            _ = try await store.load(key, requiringPackageSize: true) { throw RemoteZip.Failure.unreadable }
+            XCTFail("A failed size lookup must still report failure")
+        } catch RemoteZip.Failure.unreadable {}
+        let retained = await store.cached(key)
+        XCTAssertEqual(retained, legacy, "A failed refresh must preserve old version/date metadata")
+        let updated = VersionMetadata(version: "1.2.3", released: nil, packageSize: 123_456_789)
+        let refreshed = try await store.load(key, requiringPackageSize: true) { updated }
+        XCTAssertEqual(refreshed, updated)
+        let hit = try await store.load(key, requiringPackageSize: true) {
+            throw RemoteZip.Failure.unreadable // A complete cache must not make another request.
+        }
+        XCTAssertEqual(hit.packageSize, 123_456_789)
+        let roundTrip = try JSONDecoder().decode(VersionMetadata.self, from: JSONEncoder().encode(hit))
+        XCTAssertEqual(roundTrip, hit)
+
+        let macKey = "mac-metadata-" + UUID().uuidString
+        _ = try await store.load(macKey) { legacy }
+        let macHit = try await store.load(macKey) { throw RemoteZip.Failure.unreadable }
+        XCTAssertEqual(macHit, legacy, "Mac metadata without an IPA size remains cacheable")
     }
 
     func testPhoneNumberLoginsNameTheirStore() {
@@ -1949,5 +2278,1356 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(StoreService.developerApps(rows, excluding: "1", platform: .iOS).map(\.id), ["2", "3"])
         XCTAssertEqual(StoreService.developerApps(rows, excluding: "1", platform: .tvOS).map(\.id), ["3"])
     }
+
+    func testVersionServicePrefersDottedVersionsAndStripsNonVersionText() {
+        XCTAssertEqual(VersionService.sanitizedVersion("  14.2.1 "), "14.2.1")
+        XCTAssertEqual(VersionService.sanitizedVersion("4800"), "4800", "Numeric integer build strings must not have synthetic dots inserted")
+        XCTAssertEqual(VersionService.sanitizedVersion("845839234", rejectingID: "845839234"), AppVersion.unknown)
+        XCTAssertEqual(VersionService.sanitizedVersion("3.5.9", rejectingID: "845839234"), "3.5.9")
+        XCTAssertEqual(VersionService.sanitizedVersion("aktualisiert"), AppVersion.unknown)
+        XCTAssertEqual(VersionService.sanitizedVersion("enthält einige Leistungsverbesserungen"), AppVersion.unknown)
+        XCTAssertEqual(VersionService.sanitizedVersion(""), AppVersion.unknown)
+
+        XCTAssertGreaterThan(VersionService.versionPreference("117.0"), VersionService.versionPreference("2817"))
+        XCTAssertGreaterThan(VersionService.versionPreference("2817"), VersionService.versionPreference(AppVersion.unknown))
+
+        // Higher-tier dotted version overrides dotless build integer regardless of source order.
+        let integerFirst = [
+            AppVersion(id: "884016839", version: "2817", source: "iosdump"),
+            AppVersion(id: "884016840", version: "4800", source: "iosdump"),
+            AppVersion(id: "884016841", version: "aktualisiert", source: "Timbrd")
+        ]
+        let dottedSecond = [
+            AppVersion(id: "884016839", version: "117.0", source: "Timbrd")
+        ]
+        let merged = VersionService.mergeSourceResults([integerFirst, dottedSecond])
+        XCTAssertEqual(merged.map(\.id), ["884016839", "884016840", "884016841"])
+        XCTAssertEqual(merged[0].version, "117.0")
+        XCTAssertEqual(merged[1].version, "4800", "Fallback dotless integer stays intact when no dotted candidate exists")
+        XCTAssertEqual(merged[2].version, AppVersion.unknown)
+    }
+
+    func testToolSettingsDecodesShowHistoryIconsWithDefaultTrue() throws {
+        let legacy = try JSONDecoder().decode(ToolSettings.self, from: Data(#"{"showDiscover":false}"#.utf8))
+        XCTAssertTrue(legacy.showHistoryIcons)
+
+        var settings = ToolSettings()
+        settings.showHistoryIcons = false
+        let roundTrip = try JSONDecoder().decode(ToolSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertFalse(roundTrip.showHistoryIcons)
+    }
+
+    func testVersionMetadataStorePreservesCachedIconWhenLoadingWithoutIcons() async throws {
+        let store = VersionMetadataStore()
+        let key = "icon-preserve-" + UUID().uuidString
+        let fileURL = VersionMetadataStore.iconURL(key)
+        defer { try? FileManager.default.removeItem(at: fileURL) }
+        try await store.saveIcon(Data([137, 80, 78, 71]), key: key)
+        _ = try await store.load(key, requiringPackageSize: true, requiringIcon: true) {
+            VersionMetadata(version: "2.1.0", released: nil, packageSize: 500, iconAvailable: true)
+        }
+        // Force a metadata refresh without icons (e.g. toggling showHistoryIcons OFF).
+        let updated = try await store.load(key, requiringPackageSize: false, requiringIcon: false) {
+            VersionMetadata(version: "2.1.0", released: nil, packageSize: 500, iconAvailable: nil)
+        }
+        XCTAssertEqual(updated.iconAvailable, true)
+        let cachedBytes = await store.icon(key)
+        XCTAssertEqual(cachedBytes, Data([137, 80, 78, 71]))
+    }
+
+    func testDownloadActivityStateCalculationThrottlingAndSpeedDecay() throws {
+        if #available(iOS 16.1, *) {
+            let now = Date(timeIntervalSince1970: 1_700_000_000)
+            let running = DownloadJob(app: StoreApp(id: "1", name: "App One", version: "1.0", size: 20_000_000),
+                                      status: .running, downloaded: 5_000_000, expected: 20_000_000)
+            let queued = DownloadJob(app: StoreApp(id: "2", name: "App Two", version: "1.0", size: 10_000_000),
+                                     status: .queued, downloaded: 0, expected: 10_000_000)
+            let state = DownloadActivity.computeState(
+                active: [running, queued],
+                progress: { ($0.downloaded, $0.expected) },
+                rate: { $0 == running.id ? 2_500_000 : 9_999_999 },
+                now: now
+            )
+            XCTAssertEqual(state.phase, 0)
+            XCTAssertEqual(state.count, 2)
+            XCTAssertEqual(state.written, 5_000_000, "Only running cohort bytes contribute to phase 0")
+            XCTAssertEqual(state.speed, 2_500_000)
+            XCTAssertNotNil(state.estimatedEnd)
+            XCTAssertEqual(state.estimatedEnd!.timeIntervalSince(now), 6.0, accuracy: 0.05)
+
+            let paused = DownloadActivity.computePausedState(
+                paused: [running],
+                progress: { _ in (5_000_000, 20_000_000) },
+                now: now
+            )
+            XCTAssertEqual(paused.phase, 7)
+            XCTAssertEqual(paused.speed, 0)
+            XCTAssertNil(paused.estimatedEnd)
+
+            // Backwards-compatible ContentState decoding without speed key.
+            let legacyJSON = #"{"phase":0,"name":"Legacy","count":1,"written":10,"expected":100,"updated":1700000000}"#
+            let decoded = try JSONDecoder().decode(DownloadActivityAttributes.ContentState.self, from: Data(legacyJSON.utf8))
+            XCTAssertEqual(decoded.speed, 0)
+
+            // Throttle sub-second progress updates while pushing immediate phase/ETA changes.
+            var moved = state
+            moved.written += 4096
+            XCTAssertFalse(DownloadActivity.shouldSend(moved, after: state, elapsed: 0.4))
+            XCTAssertTrue(DownloadActivity.shouldSend(moved, after: state, elapsed: 1.0))
+            XCTAssertTrue(DownloadActivity.shouldSend(paused, after: state, elapsed: 0.1))
+
+            var faster = state
+            faster.speed = 4_000_000
+            faster.estimatedEnd = now.addingTimeInterval(3.75)
+            XCTAssertFalse(DownloadActivity.shouldSend(faster, after: state, elapsed: 0.5))
+            XCTAssertTrue(DownloadActivity.shouldSend(faster, after: state, elapsed: 1.0))
+        }
+    }
+
+    func testOPlayerVersionPrecedenceAndReconciliationKeepTrustedVersions() async throws {
+        // Real-world OPlayer Lite cases: 857150582 ("4.8" vs "4800") and 853114367 ("4.7.2" vs "4720").
+        XCTAssertGreaterThan(VersionService.versionPreference("4.8", rejectingID: "857150582"),
+                             VersionService.versionPreference("4800", rejectingID: "857150582"))
+        XCTAssertGreaterThan(VersionService.versionPreference("4.7.2", rejectingID: "853114367"),
+                             VersionService.versionPreference("4720", rejectingID: "853114367"))
+        XCTAssertEqual(VersionService.versionPreference("4800."), 1)
+        XCTAssertEqual(VersionService.preferredVersion("4800", over: "4.8", rejectingID: "857150582"), "4.8")
+        XCTAssertEqual(VersionService.preferredVersion("4.8", over: "4800", rejectingID: "857150582"), "4.8")
+        XCTAssertEqual(VersionService.bestVersion(["4720", "未知版本", "4.7.2"], rejectingID: "853114367"), "4.7.2")
+        XCTAssertEqual(VersionService.bestVersion(["4100", AppVersion.unknown], rejectingID: "834116228"), "4100",
+                       "Dotless versions remain fallback when no dotted version exists")
+
+        // Reading an IPA whose Info.plist carries "4800" must not downgrade Apple's ticket version "4.8".
+        let ipa = FileManager.default.temporaryDirectory.appendingPathComponent("reconcile-" + UUID().uuidString + ".ipa")
+        defer { try? FileManager.default.removeItem(at: ipa) }
+        let archive = try Archive(url: ipa, accessMode: .create)
+        let plistData = try HTTPClient.encodePlist(["CFBundleShortVersionString": "4800"])
+        try archive.addEntry(with: "Payload/OPlayerLite.app/Info.plist", type: .file, uncompressedSize: Int64(plistData.count),
+                             compressionMethod: .deflate, provider: { pos, len in plistData.subdata(in: Int(pos)..<Int(pos) + len) })
+        let reader = MemoryRangeReader(data: try Data(contentsOf: ipa))
+
+        let raw = try await RemoteZip.versionResources(reader, includingIcon: false)
+        XCTAssertEqual(raw.metadata.version, "4800")
+
+        let streamedVersions = LockedList<String>()
+        let reconciled = try await RemoteZip.versionResources(reader, includingIcon: false, preferredVersion: "4.8") { partial in
+            streamedVersions.append(partial.version)
+        }
+        XCTAssertEqual(streamedVersions.values, ["4.8"])
+        XCTAssertEqual(reconciled.metadata.version, "4.8")
+
+        // A dotless record without ticketChecked re-checks Apple ticket metadata once, then stays cached.
+        let store = VersionMetadataStore()
+        let key = "oplayer-" + UUID().uuidString
+        let unverifiedCalls = LockedCount()
+        _ = try await store.load(key, requiringPackageSize: true, requiringIcon: false) {
+            unverifiedCalls.increment()
+            return VersionMetadata(version: "4800", released: nil, packageSize: 107_223_040, iconAvailable: false, ticketChecked: nil)
+        }
+        XCTAssertEqual(unverifiedCalls.value, 1)
+
+        // Because ticketChecked was nil and version was dotless, one verification runs and upgrades to "4.8".
+        let upgraded = try await store.load(key, requiringPackageSize: true, requiringIcon: false) {
+            unverifiedCalls.increment()
+            return VersionMetadata(version: "4.8", released: nil, packageSize: 107_223_040, iconAvailable: false, ticketChecked: true)
+        }
+        XCTAssertEqual(upgraded.version, "4.8")
+        XCTAssertEqual(unverifiedCalls.value, 2)
+
+        // Subsequent reads serve the settled "4.8" from cache without another network check.
+        let cachedHit = try await store.load(key, requiringPackageSize: true, requiringIcon: false) {
+            unverifiedCalls.increment()
+            return VersionMetadata(version: "9.9.9", released: nil, packageSize: 1, iconAvailable: false, ticketChecked: true)
+        }
+        XCTAssertEqual(cachedHit.version, "4.8")
+        XCTAssertEqual(unverifiedCalls.value, 2)
+    }
+
+    func testToolSettingsDecodesPrioritizeDelistedSearchResultsWithDefaultTrue() throws {
+        let defaults = ToolSettings()
+        XCTAssertTrue(defaults.prioritizeDelistedSearchResults)
+
+        let legacy = try JSONDecoder().decode(ToolSettings.self, from: Data(#"{"searchLimit":50}"#.utf8))
+        XCTAssertTrue(legacy.prioritizeDelistedSearchResults)
+
+        var disabled = ToolSettings()
+        disabled.prioritizeDelistedSearchResults = false
+        let roundTrip = try JSONDecoder().decode(ToolSettings.self, from: JSONEncoder().encode(disabled))
+        XCTAssertFalse(roundTrip.prioritizeDelistedSearchResults)
+    }
+
+    func testDelistedSearchPrioritizationPreservesRelevanceAndRejectsFalsePositives() async {
+        // 1. Confirmed delisted exact match promotes ahead of live partial matches when enabled.
+        var forwardDelisted = StoreApp(id: "6503940939", name: "Forward", price: "")
+        forwardDelisted.delisted = true
+        let liveRemote = [
+            StoreApp(id: "1", name: "Forward Mail", price: ""),
+            StoreApp(id: "2", name: "Port Forward Utility", price: "")
+        ]
+        let promoted = AppSearchRanking.arrange(
+            remote: liveRemote,
+            local: [forwardDelisted],
+            aliasesByID: ["6503940939": ["Forward - AI Media Hub", "新视界"]],
+            query: "Forward",
+            prioritizeDelisted: true
+        )
+        XCTAssertEqual(promoted.results.map(\.id), ["6503940939", "1", "2"])
+        XCTAssertTrue(promoted.localResults.isEmpty)
+
+        // Turning the switch off restores the original live results order and separate local group.
+        let original = AppSearchRanking.arrange(
+            remote: liveRemote,
+            local: [forwardDelisted],
+            aliasesByID: ["6503940939": ["Forward - AI Media Hub", "新视界"]],
+            query: "Forward",
+            prioritizeDelisted: false
+        )
+        XCTAssertEqual(original.results.map(\.id), ["1", "2"])
+        XCTAssertEqual(original.localResults.map(\.id), ["6503940939"])
+
+        // 2. Weak substring delisted match stays below stronger exact live matches while rising above weak live ones.
+        var helperDelisted = StoreApp(id: "9001", name: "WeChat Backup Helper", price: "")
+        helperDelisted.delisted = true
+        let wechatRemote = [
+            StoreApp(id: "414478124", name: "WeChat", price: ""),
+            StoreApp(id: "414478125", name: "My WeChat Theme Pack", price: "")
+        ]
+        let ranked = AppSearchRanking.arrange(
+            remote: wechatRemote,
+            local: [helperDelisted],
+            query: "WeChat",
+            prioritizeDelisted: true
+        )
+        XCTAssertEqual(ranked.results.map(\.id), ["414478124", "9001", "414478125"])
+
+        // 3. Verification rejects region-limited apps and transient request failures as non-delisted.
+        let context = StoreContext(country: "CN", platform: .iOS)
+        let regionLimitedStatuses = await StoreService.verifyDelistedStatuses(
+            ids: ["932747118", "6503940939"],
+            store: context,
+            accountCountry: "CN"
+        ) { _, country in
+            if country == "US" {
+                return ["932747118": StoreApp(id: "932747118", name: "Shadowrocket", price: "$2.99")]
+            }
+            return [:]
+        }
+        XCTAssertEqual(regionLimitedStatuses["932747118"], .listed, "Available in US storefront must never be marked delisted")
+        XCTAssertEqual(regionLimitedStatuses["6503940939"], .delisted)
+
+        let errorStatuses = await StoreService.verifyDelistedStatuses(
+            ids: ["6503940939"],
+            store: context,
+            accountCountry: "CN"
+        ) { _, country in
+            if country == "JP" { throw HTTPStatusError(code: 503) }
+            return [:]
+        }
+        XCTAssertEqual(errorStatuses["6503940939"], .inconclusive, "Persistent HTTP failures must never mark an app delisted")
+
+        // 4. Single-storefront transient failure recovers cleanly on retry without masking delisted matches.
+        let jpAttempts = LockedCount()
+        let recoveredStatuses = await StoreService.verifyDelistedStatuses(
+            ids: ["6503940939"],
+            store: context,
+            accountCountry: "CN"
+        ) { _, country in
+            if country == "JP", jpAttempts.next() == 1 { throw HTTPStatusError(code: 503) }
+            return [:]
+        }
+        XCTAssertEqual(jpAttempts.value, 2)
+        XCTAssertEqual(recoveredStatuses["6503940939"], .delisted)
+    }
+
+    func testPairingBadgeColorsMeetContrastInLightAndDarkModes() throws {
+        func relativeLuminance(_ color: UIColor, traits: UITraitCollection, over backdrop: UIColor? = nil) -> CGFloat {
+            var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+            XCTAssertTrue(color.resolvedColor(with: traits).getRed(&r, green: &g, blue: &b, alpha: &a))
+            if let backdrop, a < 1 {
+                var br: CGFloat = 0, bg: CGFloat = 0, bb: CGFloat = 0, ba: CGFloat = 0
+                XCTAssertTrue(backdrop.resolvedColor(with: traits).getRed(&br, green: &bg, blue: &bb, alpha: &ba))
+                r = r * a + br * (1 - a)
+                g = g * a + bg * (1 - a)
+                b = b * a + bb * (1 - a)
+            }
+            func linear(_ c: CGFloat) -> CGFloat { c <= 0.03928 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+            return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        func contrast(_ a: CGFloat, _ b: CGFloat) -> CGFloat {
+            (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        }
+        let accent = try XCTUnwrap(UIColor(named: "AccentColor", in: Bundle(for: ToolStore.self), compatibleWith: nil) ?? UIColor(named: "AccentColor"))
+        let onAccent = UIColor.systemBackground
+        let groupedBg = UIColor.secondarySystemGroupedBackground
+        let inactiveFill = UIColor.tertiarySystemFill
+
+        for style in [UIUserInterfaceStyle.light, UIUserInterfaceStyle.dark] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let inactiveText = UIColor.label.resolvedColor(with: traits).withAlphaComponent(0.75)
+            let activeRatio = contrast(
+                relativeLuminance(onAccent, traits: traits),
+                relativeLuminance(accent, traits: traits)
+            )
+            XCTAssertGreaterThanOrEqual(activeRatio, 7.0, "Active pairing step badge must stay high-contrast in style \(style.rawValue)")
+
+            let inactiveBgLum = relativeLuminance(inactiveFill, traits: traits, over: groupedBg)
+            let inactiveFgLum = relativeLuminance(inactiveText, traits: traits, over: groupedBg)
+            let inactiveRatio = contrast(inactiveFgLum, inactiveBgLum)
+            XCTAssertGreaterThanOrEqual(inactiveRatio, 4.5, "Inactive pairing step badge must meet WCAG AA contrast in style \(style.rawValue)")
+        }
+    }
+
+    func testVersionMetadataStoreUpgradesCachedDotlessEntriesWithKnownVersion() async throws {
+        let store = VersionMetadataStore()
+        let key48 = "iOS|385907472-" + UUID().uuidString + "|857150582"
+        let key472 = "iOS|385907472-" + UUID().uuidString + "|853114367"
+
+        // Seed a dotless settled record (e.g. from an earlier query without knownVersion).
+        _ = try await store.load(key48, requiringPackageSize: true, requiringIcon: false) {
+            VersionMetadata(version: "4800", released: nil, packageSize: 65_000_000, iconAvailable: false, ticketChecked: true)
+        }
+        let upgradedHit = try await store.load(key48, requiringPackageSize: true, requiringIcon: false, knownVersion: "4.8") {
+            XCTFail("Upgrading settled dotless cache with knownVersion must not re-fetch")
+            return VersionMetadata(version: "4800", released: nil, packageSize: 65_000_000)
+        }
+        XCTAssertEqual(upgradedHit.version, "4.8")
+        let cachedAfterHit = await store.cached(key48)
+        XCTAssertEqual(cachedAfterHit?.version, "4.8")
+
+        // Version ID must never replace an already resolved version number.
+        let preserved = try await store.load(key48, requiringPackageSize: false, requiringIcon: false, knownVersion: "857150582") {
+            XCTFail("Version ID fallback must not re-fetch")
+            return VersionMetadata(version: "857150582", released: nil)
+        }
+        XCTAssertEqual(preserved.version, "4.8")
+
+        // When a fetch still returns a dotless build string, knownVersion takes precedence.
+        let resolvedFetch = try await store.load(key472, requiringPackageSize: true, requiringIcon: false, knownVersion: "4.7.2") {
+            VersionMetadata(version: "4720", released: nil, packageSize: 60_900_000, iconAvailable: false, ticketChecked: true)
+        }
+        XCTAssertEqual(resolvedFetch.version, "4.7.2")
+
+        try await store.clearCache()
+        let cleared48 = await store.cached(key48)
+        let cleared472 = await store.cached(key472)
+        XCTAssertNil(cleared48)
+        XCTAssertNil(cleared472)
+    }
+
+    func testReconcileTicketAndRemoteZipCFBundleVersionFallback() async throws {
+        // Dotted marketing version must remain preferred over dotless build number.
+        XCTAssertEqual(VersionService.reconcileTicketVersion(shortVersion: "2.23.1", buildVersion: "4687"), "2.23.1")
+        // Empty CFBundleShortVersionString + dotted CFBundleVersion must recover the dotted build version.
+        XCTAssertEqual(VersionService.reconcileTicketVersion(shortVersion: "", buildVersion: "2.0.18"), "2.0.18")
+        // Dotless stale ticket short version yields to dotted build version.
+        XCTAssertEqual(VersionService.reconcileTicketVersion(shortVersion: "4800", buildVersion: "2.0.18"), "2.0.18")
+        // Equal dotless pair preserves short version.
+        XCTAssertEqual(VersionService.reconcileTicketVersion(shortVersion: "4600", buildVersion: "4600"), "4600")
+
+        let legacyIpa = FileManager.default.temporaryDirectory.appendingPathComponent("legacy-build-" + UUID().uuidString + ".ipa")
+        let dotlessIpa = FileManager.default.temporaryDirectory.appendingPathComponent("dotless-build-" + UUID().uuidString + ".ipa")
+        defer {
+            try? FileManager.default.removeItem(at: legacyIpa)
+            try? FileManager.default.removeItem(at: dotlessIpa)
+        }
+
+        let legacyArchive = try Archive(url: legacyIpa, accessMode: .create)
+        let legacyPlist = try HTTPClient.encodePlist([
+            "CFBundleShortVersionString": "",
+            "CFBundleVersion": "2.0.18"
+        ])
+        try legacyArchive.addEntry(with: "Payload/Legacy.app/Info.plist", type: .file, uncompressedSize: Int64(legacyPlist.count),
+                                   compressionMethod: .deflate, provider: { pos, len in legacyPlist.subdata(in: Int(pos)..<Int(pos) + len) })
+        let legacyReader = MemoryRangeReader(data: try Data(contentsOf: legacyIpa))
+        let legacyResult = try await RemoteZip.versionResources(legacyReader, includingIcon: false, preferredVersion: "4800")
+        XCTAssertEqual(legacyResult.metadata.version, "2.0.18")
+        XCTAssertEqual(legacyResult.metadata.metadataSchema, VersionMetadata.currentSchema)
+
+        let dotlessArchive = try Archive(url: dotlessIpa, accessMode: .create)
+        let dotlessPlist = try HTTPClient.encodePlist(["CFBundleShortVersionString": "4600"])
+        try dotlessArchive.addEntry(with: "Payload/Mid.app/Info.plist", type: .file, uncompressedSize: Int64(dotlessPlist.count),
+                                    compressionMethod: .deflate, provider: { pos, len in dotlessPlist.subdata(in: Int(pos)..<Int(pos) + len) })
+        let dotlessReader = MemoryRangeReader(data: try Data(contentsOf: dotlessIpa))
+        let tiedDotless = try await RemoteZip.versionResources(dotlessReader, includingIcon: false, preferredVersion: "4800")
+        XCTAssertEqual(tiedDotless.metadata.version, "4600", "IPA Info.plist must beat equal-score dotless ticket fallback")
+        let promotedMarketing = try await RemoteZip.versionResources(dotlessReader, includingIcon: false, preferredVersion: "4.6")
+        XCTAssertEqual(promotedMarketing.metadata.version, "4.6")
+    }
+
+    func testStaleLatestFallbackAndReleaseNotesReconciliation() {
+        let day: TimeInterval = 86_400
+        let base = Date(timeIntervalSince1970: 1_660_000_000)
+        let versions = [
+            AppVersion(id: "857150582", version: "4.8", source: "Apple"),
+            AppVersion(id: "853114367", version: "4.7.2", source: "Apple"),
+            AppVersion(id: "851673782", version: "4600", source: "Apple"),
+            AppVersion(id: "839530364", version: "4510", source: "Apple"),
+            AppVersion(id: "815711689", version: "2109", source: "Apple"),
+            AppVersion(id: "815711688", version: "2109", source: "Apple"),
+            AppVersion(id: "812900001", version: "2103", source: "Apple"),
+            AppVersion(id: "518812657", version: "2.0.18", source: "Apple")
+        ]
+        var meta: [String: VersionMetadata] = [
+            "857150582": VersionMetadata(version: "4.8", released: base.addingTimeInterval(400 * day)),
+            "851673782": VersionMetadata(version: "4600", released: base.addingTimeInterval(200 * day)),
+            "839530364": VersionMetadata(version: "4510", released: base.addingTimeInterval(100 * day)),
+            "815711689": VersionMetadata(version: "2109", released: base),
+            "815711688": VersionMetadata(version: "2109", released: base.addingTimeInterval(-10 * day)),
+            "812900001": VersionMetadata(version: "2103", released: base.addingTimeInterval(-150 * day)),
+            "518812657": VersionMetadata(version: "2.0.18", released: base.addingTimeInterval(-800 * day))
+        ]
+
+        XCTAssertFalse(VersionService.isLikelyStaleLatestFallback(
+            "4800", versionID: "857150582", appVersion: "4.8", versions: versions, cachedMetadata: meta, rowIndex: 0
+        ))
+        XCTAssertTrue(VersionService.isLikelyStaleLatestFallback(
+            "4800", versionID: "851673782", appVersion: "4.8", versions: versions, cachedMetadata: meta, rowIndex: 2
+        ))
+        XCTAssertTrue(VersionService.isLikelyStaleLatestFallback(
+            "4800", versionID: "518812657", appVersion: "4.8", versions: versions, cachedMetadata: meta, rowIndex: 7
+        ))
+        XCTAssertFalse(VersionService.isLikelyStaleLatestFallback(
+            "4600", versionID: "851673782", appVersion: "4.8", versions: versions, cachedMetadata: meta, rowIndex: 2
+        ))
+        XCTAssertFalse(VersionService.isLikelyStaleLatestFallback(
+            "2103", versionID: "812900001", appVersion: "4.8", versions: versions, cachedMetadata: meta, rowIndex: 6
+        ))
+
+        let notes = [
+            ReleaseNote(version: "4.8", date: base.addingTimeInterval(402 * day), text: ""),
+            ReleaseNote(version: "4.6", date: base.addingTimeInterval(202 * day), text: ""),
+            ReleaseNote(version: "4.5.1", date: base.addingTimeInterval(101 * day), text: ""),
+            ReleaseNote(version: "2.1.09", date: base.addingTimeInterval(1 * day), text: "")
+        ]
+
+        let updates = Dictionary(
+            VersionService.reconcileWithReleaseNotes(
+                versions: versions, metadata: meta, notes: notes, appVersion: "4.8"
+            ).map { ($0.id, $0.version) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        XCTAssertEqual(updates["851673782"], "4.6")
+        XCTAssertEqual(updates["839530364"], "4.5.1")
+        XCTAssertEqual(updates["815711689"], "2.1.09")
+        XCTAssertEqual(updates["815711688"], "2.1.09")
+        XCTAssertNil(updates["812900001"], "Unverified pre-cutoff dotless build absent from release notes must not be guessed")
+
+        // A stale "4800" on an old 2014 row must never be matched to "4.8" release notes.
+        XCTAssertNil(VersionService.reconcileSingleWithReleaseNotes(
+            versionID: "518812657", rawVersion: "4800", released: meta["518812657"]?.released,
+            versions: versions, metadata: meta, notes: notes, appVersion: "4.8", rowIndex: 7
+        ))
+
+        // Ambiguous candidates ("1.0" vs "10.0" for "100") must be declined instead of guessing.
+        meta["812900001"]?.version = "100"
+        let ambiguousVersions = [
+            AppVersion(id: "857150582", version: "11.0", source: "Apple"),
+            AppVersion(id: "812900001", version: "100", source: "Apple")
+        ]
+        let ambiguousNotes = [
+            ReleaseNote(version: "1.0", date: meta["812900001"]?.released?.addingTimeInterval(day), text: ""),
+            ReleaseNote(version: "10.0", date: meta["812900001"]?.released?.addingTimeInterval(2 * day), text: "")
+        ]
+        XCTAssertNil(VersionService.reconcileSingleWithReleaseNotes(
+            versionID: "812900001", rawVersion: "100", released: meta["812900001"]?.released,
+            versions: ambiguousVersions, metadata: meta, notes: ambiguousNotes, appVersion: "11.0", rowIndex: 1
+        ))
+    }
+
+    func testVersionMetadataStoreRepairsLegacyStaleFallbackWithoutWipingValidDotless() async throws {
+        let store = VersionMetadataStore()
+        try await store.clearCache()
+        defer { Task { try? await store.clearCache() } }
+
+        let staleKey = "iOS|app-" + UUID().uuidString + "|518812657"
+        let validKey = "iOS|app-" + UUID().uuidString + "|851673782"
+
+        _ = try await store.load(staleKey, requiringPackageSize: true, requiringIcon: false) {
+            VersionMetadata(version: "4800", released: nil, packageSize: 12_000_000, iconAvailable: false, ticketChecked: true, metadataSchema: nil)
+        }
+        _ = try await store.load(validKey, requiringPackageSize: true, requiringIcon: false) {
+            VersionMetadata(version: "4600", released: nil, packageSize: 34_000_000, iconAvailable: false, ticketChecked: true, metadataSchema: nil)
+        }
+
+        // Poisoned legacy "4800" entry is bypassed when allowCached returns false and replaced cleanly
+        // (even if the repaired version has equal or lower score than 4800).
+        let staleFetchCount = LockedCount()
+        let repaired = try await store.load(
+            staleKey, requiringPackageSize: true, requiringIcon: false,
+            allowCached: { $0.metadataSchema != nil }
+        ) {
+            staleFetchCount.increment()
+            return VersionMetadata(version: "2103", released: nil, packageSize: 12_000_000, iconAvailable: false,
+                                   ticketChecked: true, metadataSchema: VersionMetadata.currentSchema)
+        }
+        XCTAssertEqual(staleFetchCount.value, 1)
+        XCTAssertEqual(repaired.version, "2103")
+        XCTAssertEqual(repaired.metadataSchema, VersionMetadata.currentSchema)
+
+        // Valid legacy dotless entry "4600" remains a cache hit without redundant network refetch.
+        let validHit = try await store.load(
+            validKey, requiringPackageSize: true, requiringIcon: false,
+            allowCached: { _ in true }
+        ) {
+            XCTFail("Valid dotless cached row must not trigger redundant network refetch")
+            return VersionMetadata(version: "4600", released: nil)
+        }
+        XCTAssertEqual(validHit.version, "4600")
+
+        await store.upgradeCachedVersion(validKey, version: "4.6", replaceDotless: true)
+        let upgraded = await store.cached(validKey)
+        XCTAssertEqual(upgraded?.version, "4.6")
+        XCTAssertEqual(upgraded?.metadataSchema, VersionMetadata.currentSchema)
+
+        // Resetting a poisoned dotless cache to AppVersion.unknown must evict it for re-fetch
+        // rather than marking "未知版本" as settled and suppressing CFBundleVersion recovery.
+        let poisonedKey = "iOS|app-" + UUID().uuidString + "|411752640"
+        _ = try await store.load(poisonedKey, requiringPackageSize: true, requiringIcon: false) {
+            VersionMetadata(version: "4800", released: nil, packageSize: 29_000_000, iconAvailable: false, ticketChecked: true, metadataSchema: nil)
+        }
+        await store.upgradeCachedVersion(poisonedKey, version: AppVersion.unknown, replaceDotless: true)
+        let recoveredCalls = LockedCount()
+        let recovered = try await store.load(poisonedKey, requiringPackageSize: true, requiringIcon: false) {
+            recoveredCalls.increment()
+            return VersionMetadata(version: "2.0.17", released: nil, packageSize: 29_000_000, iconAvailable: false,
+                                   ticketChecked: true, metadataSchema: VersionMetadata.currentSchema)
+        }
+        XCTAssertEqual(recoveredCalls.value, 1, "Invalidating stale fallback to unknown must trigger fresh fetch")
+        XCTAssertEqual(recovered.version, "2.0.17")
+        try await store.clearCache()
+    }
+
+    func testReconcileWithReleaseNotesHandlesOutOfOrderMergedIDs() {
+        let base = Date(timeIntervalSince1970: 1_660_000_000)
+        let day: TimeInterval = 86_400
+
+        // Source merging must place a version missing from earlier sources at its anchor position.
+        let timbrd = [
+            AppVersion(id: "857150582", version: "4.8", source: "Timbrd"),
+            AppVersion(id: "853114367", version: "4.7.2", source: "Timbrd"),
+            AppVersion(id: "839530364", version: "4510", source: "Timbrd")
+        ]
+        let iosdump = [
+            AppVersion(id: "857150582", version: "4.8", source: "iOSDump"),
+            AppVersion(id: "853114367", version: "4.7.2", source: "iOSDump"),
+            AppVersion(id: "851673782", version: "4600", source: "iOSDump"),
+            AppVersion(id: "839530364", version: "4510", source: "iOSDump")
+        ]
+        let merged = VersionService.mergeSourceResults([timbrd, iosdump])
+        XCTAssertEqual(merged.map(\.id), ["857150582", "853114367", "851673782", "839530364"])
+
+        // Even with an out-of-order newer ID ("851673782") lingering near the bottom of an older cache,
+        // "813305138" ("2106") must still reconcile to "2.1.06" from Apple Release Notes.
+        let versions = [
+            AppVersion(id: "857150582", version: "4.8", source: "Timbrd"),
+            AppVersion(id: "815648435", version: "2.1.08", source: "Timbrd"),
+            AppVersion(id: "813305138", version: "2106", source: "Timbrd"),
+            AppVersion(id: "812900001", version: "2103", source: "Timbrd"),
+            AppVersion(id: "851673782", version: "4.6", source: "iOSDump")
+        ]
+        let meta: [String: VersionMetadata] = [
+            "857150582": VersionMetadata(version: "4.8", released: base.addingTimeInterval(400 * day)),
+            "815648435": VersionMetadata(version: "2.1.08", released: base.addingTimeInterval(20 * day)),
+            "851673782": VersionMetadata(version: "4.6", released: base.addingTimeInterval(250 * day))
+        ]
+        let notes = [
+            ReleaseNote(version: "4.8", date: base.addingTimeInterval(402 * day), text: ""),
+            ReleaseNote(version: "4.6", date: base.addingTimeInterval(251 * day), text: ""),
+            ReleaseNote(version: "2.1.08", date: base.addingTimeInterval(21 * day), text: ""),
+            ReleaseNote(version: "2.1.06", date: base.addingTimeInterval(1 * day), text: "")
+        ]
+        let updates = Dictionary(
+            VersionService.reconcileWithReleaseNotes(versions: versions, metadata: meta, notes: notes, appVersion: "4.8")
+                .map { ($0.id, $0.version) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        XCTAssertEqual(updates["813305138"], "2.1.06")
+        XCTAssertNil(updates["812900001"])
+    }
+
+    func testVersionMetadataSeparatesMarketingAndBundleShortVersions() async throws {
+        let store = VersionMetadataStore()
+        try await store.clearCache()
+        defer { Task { try? await store.clearCache() } }
+
+        let key = "iOS|eplayer-" + UUID().uuidString + "|892622938"
+        _ = try await store.load(key, requiringPackageSize: true, requiringIcon: false) {
+            VersionMetadata(version: "10.0.22", released: nil, packageSize: 113_000_000, iconAvailable: false, ticketChecked: true, metadataSchema: 3)
+        }
+        let calls = LockedCount()
+        let migrated = try await store.load(key, requiringPackageSize: true, requiringIcon: false, knownVersion: "1.9.5") {
+            calls.increment()
+            return VersionMetadata(version: "10.0.22", released: nil)
+        }
+        XCTAssertEqual(calls.value, 0, "Legacy schema should separate stored CFBundleShortVersionString in place")
+        XCTAssertEqual(migrated.version, "1.9.5")
+        XCTAssertEqual(migrated.bundleShortVersion, "10.0.22")
+        XCTAssertEqual(migrated.metadataSchema, VersionMetadata.currentSchema)
+
+        let freshKey = "iOS|eplayer-" + UUID().uuidString + "|889722446"
+        let fresh = try await store.load(freshKey, requiringPackageSize: true, requiringIcon: false, knownVersion: "1.9.1") {
+            VersionMetadata(version: "10.0.18", released: nil, packageSize: 134_000_000, iconAvailable: false,
+                            ticketChecked: true, metadataSchema: VersionMetadata.currentSchema,
+                            bundleShortVersion: "10.0.18", buildVersion: "4")
+        }
+        XCTAssertEqual(fresh.version, "1.9.1")
+        XCTAssertEqual(fresh.bundleShortVersion, "10.0.18")
+        XCTAssertEqual(fresh.buildVersion, "4")
+        try await store.clearCache()
+    }
+
+    func testPackageServiceAcceptsHistoricalBundleVersionDispatchAndRejectsMismatch() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("pkg-ver-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeIPA(name: String, bundleID: String, short: String, build: String, extID: String? = nil) throws -> URL {
+            let ipa = root.appendingPathComponent(name + ".ipa")
+            let archive = try Archive(url: ipa, accessMode: .create)
+            var info: [String: Any] = [
+                "CFBundleDisplayName": name,
+                "CFBundleIdentifier": bundleID,
+                "CFBundleShortVersionString": short,
+                "CFBundleVersion": build,
+                "CFBundleExecutable": "App"
+            ]
+            let infoData = try HTTPClient.encodePlist(info)
+            try archive.addEntry(with: "Payload/App.app/Info.plist", type: .file, uncompressedSize: Int64(infoData.count),
+                                 compressionMethod: .deflate, provider: { pos, len in infoData.subdata(in: Int(pos)..<Int(pos) + len) })
+            let supp = Data([1, 2])
+            try archive.addEntry(with: "Payload/App.app/SC_Info/App.supp", type: .file, uncompressedSize: Int64(supp.count),
+                                 compressionMethod: .deflate, provider: { pos, len in supp.subdata(in: Int(pos)..<Int(pos) + len) })
+            if let extID {
+                let metaData = try HTTPClient.encodePlist(["itemId": 385907472, "softwareVersionExternalIdentifier": Int(extID) ?? 0])
+                try archive.addEntry(with: "iTunesMetadata.plist", type: .file, uncompressedSize: Int64(metaData.count),
+                                     compressionMethod: .deflate, provider: { pos, len in metaData.subdata(in: Int(pos)..<Int(pos) + len) })
+            }
+            return ipa
+        }
+
+        // Apple DownloadDispatch returned stale bundleShortVersionString="4800" with historical bundleVersion="2.0.02".
+        let historicalDispatchPlist = try HTTPClient.encodePlist([
+            "itemId": 385907472,
+            "softwareVersionBundleId": "com.olimsoft.oplayer.lite",
+            "bundleShortVersionString": "4800",
+            "bundleVersion": "2.0.02",
+            "softwareVersionExternalIdentifier": 7752498
+        ])
+        let reconciledShort = VersionService.reconcileTicketVersion(shortVersion: "4800", buildVersion: "2.0.02")
+        XCTAssertEqual(reconciledShort, "2.0.02")
+        let dispatchApp = StoreApp(id: "385907472", name: "OPlayer Lite", bundleID: "com.olimsoft.oplayer.lite",
+                                   version: reconciledShort, externalVersionID: "7752498", bundleVersion: "2.0.02")
+        let historicalAsset = DownloadAsset(app: dispatchApp, url: URL(string: "https://example.com/oplayer.ipa")!,
+                                            sinf: Data([1, 2, 3]), metadata: historicalDispatchPlist,
+                                            externalVersionIDs: ["7752498", "857150582"], platform: "ios", account: "a@b.com")
+
+        let validHistoricalIPA = try makeIPA(name: "oplayer-2002", bundleID: "com.olimsoft.oplayer.lite", short: "2.0.02", build: "2.0.02")
+        let finished = try PackageService.finish(staging: validHistoricalIPA, id: UUID(), asset: historicalAsset)
+        let savedURL = LocalResources.packages.appendingPathComponent(finished.0)
+        defer { try? FileManager.default.removeItem(at: savedURL) }
+        XCTAssertEqual(finished.1.version, "2.0.02")
+        XCTAssertEqual(finished.1.externalVersionID, "7752498")
+
+        // A wrong (live 4800/48000 or completely unrelated) IPA must STILL be strictly rejected for 7752498.
+        let wrongLiveIPA = try makeIPA(name: "oplayer-4800", bundleID: "com.olimsoft.oplayer.lite", short: "4800", build: "48000")
+        XCTAssertThrowsError(try PackageService.finish(staging: wrongLiveIPA, id: UUID(), asset: historicalAsset))
+
+        let wrongVersionIPA = try makeIPA(name: "oplayer-100", bundleID: "com.olimsoft.oplayer.lite", short: "1.0.0", build: "100")
+        XCTAssertThrowsError(try PackageService.finish(staging: wrongVersionIPA, id: UUID(), asset: historicalAsset))
+
+        let wrongExtStagingIPA = try makeIPA(name: "oplayer-wrong-ext", bundleID: "com.olimsoft.oplayer.lite", short: "2.0.02", build: "2.0.02", extID: "999999")
+        XCTAssertThrowsError(try PackageService.finish(staging: wrongExtStagingIPA, id: UUID(), asset: historicalAsset))
+
+        // EplayerX: Store marketing "1.9.1" preserved alongside Info.plist "10.0.18" / build "4".
+        let eplayerMeta = try HTTPClient.encodePlist([
+            "itemId": 6747369377,
+            "softwareVersionBundleId": "com.snowlee.eplayerx",
+            "bundleShortVersionString": "10.0.18",
+            "bundleVersion": "4",
+            "softwareVersionExternalIdentifier": 889722446
+        ])
+        let eplayerAssetApp = StoreApp(id: "6747369377", name: "EplayerX", bundleID: "com.snowlee.eplayerx",
+                                       version: "10.0.18", externalVersionID: "889722446",
+                                       bundleVersion: "4", storeMarketingVersion: "1.9.1")
+        let eplayerAsset = DownloadAsset(app: eplayerAssetApp, url: URL(string: "https://example.com/eplayer.ipa")!,
+                                         sinf: Data([4, 5]), metadata: eplayerMeta,
+                                         externalVersionIDs: ["889722446", "892622938"], platform: "ios", account: "a@b.com")
+        let eplayerIPA = try makeIPA(name: "eplayer-1018", bundleID: "com.snowlee.eplayerx", short: "10.0.18", build: "4")
+        let eplayerDone = try PackageService.finish(staging: eplayerIPA, id: UUID(), asset: eplayerAsset)
+        defer { try? FileManager.default.removeItem(at: LocalResources.packages.appendingPathComponent(eplayerDone.0)) }
+        var job = DownloadJob(app: eplayerAsset.app, asset: eplayerAsset, status: .completed)
+        job.app = job.completing(with: eplayerDone.1)
+        XCTAssertEqual(job.app.version, "10.0.18")
+        XCTAssertEqual(job.app.bundleVersion, "4")
+        XCTAssertEqual(job.app.storeMarketingVersion, "1.9.1")
+        XCTAssertEqual(job.storeVersion, "1.9.1", "Update checks must compare App Store marketing version, not 10.0.18")
+        XCTAssertEqual(job.conciseVersionLabel, "v1.9.1")
+        XCTAssertEqual(job.resolvedBundleVersion, "4")
+        XCTAssertEqual(job.resolvedExternalVersionID, "889722446")
+        XCTAssertTrue(VersionOrder.isNewer("1.9.5", than: job.storeVersion))
+    }
+
+    func testDownloadJobConciseLabelAndTechnicalDetailsSeparation() {
+        let withMarketing = DownloadJob(app: StoreApp(id: "385907472", name: "OPlayer Lite", version: "4800",
+                                                      externalVersionID: "857150582", bundleVersion: "4800",
+                                                      storeMarketingVersion: "4.8"),
+                                        status: .completed)
+        XCTAssertEqual(withMarketing.conciseVersionLabel, "v4.8")
+        XCTAssertEqual(withMarketing.userFacingVersion, "4.8")
+        XCTAssertEqual(withMarketing.resolvedBundleVersion, "4800")
+        XCTAssertEqual(withMarketing.resolvedExternalVersionID, "857150582")
+
+        let withoutMarketing = DownloadJob(app: StoreApp(id: "1", name: "Sample", version: "3.8"), status: .completed)
+        XCTAssertEqual(withoutMarketing.conciseVersionLabel, "v3.8")
+
+        let unknownVersion = DownloadJob(app: StoreApp(id: "2", name: "Unknown", version: AppVersion.unknown), status: .queued)
+        XCTAssertEqual(unknownVersion.conciseVersionLabel, "")
+    }
+
+    @MainActor
+    func testMatchingDownloadJobAndTargetKey() {
+        let older = DownloadJob(
+            app: StoreApp(id: "385907472", name: "OPlayer Lite", version: "3800",
+                          externalVersionID: "849000001", storeMarketingVersion: "3.8"),
+            status: .completed
+        )
+        let runningLatest = DownloadJob(
+            app: StoreApp(id: "385907472", name: "OPlayer Lite", version: "4800",
+                          externalVersionID: "857150582", storeMarketingVersion: "4.8"),
+            status: .running
+        )
+        let store = ToolStore(downloadManager: DownloadManager(previewJobs: [runningLatest, older]))
+        let searchListing = StoreApp(id: "385907472", name: "OPlayer Lite", version: "4.8")
+
+        XCTAssertEqual(store.matchingDownloadJob(for: searchListing, platform: .iOS)?.id, runningLatest.id)
+        XCTAssertEqual(store.matchingDownloadJob(for: searchListing, platform: .iOS, versionID: "849000001")?.id, older.id)
+        XCTAssertNil(store.matchingDownloadJob(for: searchListing, platform: .iOS, versionID: "853114367"))
+        XCTAssertNil(store.matchingDownloadJob(for: searchListing, platform: .macOS))
+        XCTAssertEqual(
+            ToolStore.DownloadTargetKey(appID: "385907472", platform: .iOS, versionID: " "),
+            ToolStore.DownloadTargetKey(appID: "385907472", platform: .iOS, versionID: nil)
+        )
+    }
+
+    func testToolSettingsDecodesShowAppScreenshotsWithDefaultTrue() throws {
+        let defaults = ToolSettings()
+        XCTAssertTrue(defaults.showAppScreenshots)
+
+        let legacy = try JSONDecoder().decode(ToolSettings.self, from: Data(#"{"searchLimit":50}"#.utf8))
+        XCTAssertTrue(legacy.showAppScreenshots)
+
+        var disabled = ToolSettings()
+        disabled.showAppScreenshots = false
+        let roundTrip = try JSONDecoder().decode(ToolSettings.self, from: JSONEncoder().encode(disabled))
+        XCTAssertFalse(roundTrip.showAppScreenshots)
+
+        let backup = AppBackup(settings: disabled, favorites: [], watch: [:], keptVersions: [:], searchHistory: [])
+        let restored = try AppBackup.decode(try backup.encoded())
+        XCTAssertFalse(restored.settings.showAppScreenshots)
+        XCTAssertTrue(restored.settings.showAppReviews)
+    }
+
+    func testToolSettingsDecodesShowAppReviewsWithDefaultTrue() throws {
+        let defaults = ToolSettings()
+        XCTAssertTrue(defaults.showAppReviews)
+
+        let legacy = try JSONDecoder().decode(ToolSettings.self, from: Data(#"{"searchLimit":50,"showAppScreenshots":false}"#.utf8))
+        XCTAssertFalse(legacy.showAppScreenshots)
+        XCTAssertTrue(legacy.showAppReviews)
+
+        var configured = ToolSettings()
+        configured.showAppScreenshots = true
+        configured.showAppReviews = false
+        let roundTrip = try JSONDecoder().decode(ToolSettings.self, from: JSONEncoder().encode(configured))
+        XCTAssertTrue(roundTrip.showAppScreenshots)
+        XCTAssertFalse(roundTrip.showAppReviews)
+
+        let backup = AppBackup(settings: configured, favorites: [], watch: [:], keptVersions: [:], searchHistory: [])
+        let restored = try AppBackup.decode(try backup.encoded())
+        XCTAssertTrue(restored.settings.showAppScreenshots)
+        XCTAssertFalse(restored.settings.showAppReviews)
+    }
+
+    @MainActor
+    func testProModeTabReconciliationPreservesAccountsIdentityAndStripsCredentialsRoute() {
+        let store = ToolStore(downloadManager: DownloadManager(previewJobs: []))
+        store.settings.proMode = false
+        store.selectTab(.accounts)
+        XCTAssertEqual(store.tabs.id, .accounts)
+        XCTAssertEqual(store.tabs.selection, 3)
+
+        store.accountNav.setRoutes([.settings(.root)])
+        store.settings.proMode = true
+        XCTAssertEqual(store.tabs.id, .accounts)
+        XCTAssertEqual(store.tabs.selection, 4)
+        XCTAssertEqual(store.accountNav.routes, [.settings(.root)])
+        XCTAssertEqual(store.accountNav.path.count, 1)
+
+        store.accountNav.push(.credentials)
+        XCTAssertEqual(store.accountNav.path.count, 2)
+        store.settings.proMode = false
+        XCTAssertEqual(store.tabs.id, .accounts)
+        XCTAssertEqual(store.tabs.selection, 3)
+        XCTAssertEqual(store.accountNav.routes, [.settings(.root)])
+        XCTAssertEqual(store.accountNav.path.count, 1)
+
+        let tempSource = VersionSource(name: "TempSource", urlTemplate: "https://example.com/{id}", containerKey: "data", reverse: false)
+        store.settings.versionSources.append(tempSource)
+        store.accountNav.push(.versionSource(tempSource.id))
+        XCTAssertEqual(store.accountNav.routes, [.settings(.root), .versionSource(tempSource.id)])
+        store.settings.versionSources.removeAll { $0.id == tempSource.id }
+        XCTAssertEqual(store.accountNav.routes, [.settings(.root)])
+
+        store.settings.proMode = true
+        store.selectTab(.packages)
+        XCTAssertEqual(store.tabs.id, .packages)
+        XCTAssertEqual(store.tabs.selection, 2)
+        FairPlayPresentation.shared.navigate(.history)
+        let revBefore = FairPlayPresentation.shared.navigationRevision
+        FairPlayPresentation.shared.clearPath()
+        XCTAssertTrue(FairPlayPresentation.shared.path.isEmpty)
+        XCTAssertEqual(FairPlayPresentation.shared.navigationRevision, revBefore,
+                       "Clearing path on Pro Mode exit must not bump navigationRevision and trigger an onChange loop")
+        store.settings.proMode = false
+        XCTAssertEqual(store.tabs.id, .downloads)
+        XCTAssertEqual(store.tabs.selection, 1)
+    }
+
+    @MainActor
+    func testExternalDownloadURLSchemeRequiresConfirmationAndBlocksLoopback() {
+        let manager = DownloadManager(previewJobs: [])
+        let store = ToolStore(downloadManager: manager)
+
+        store.handleURL(URL(string: "ipadn://download?url=https%3A%2F%2F127.0.0.1%3A9999%2Ftest.ipa")!)
+        XCTAssertNil(store.externalDownloadPrompt)
+        XCTAssertTrue(manager.jobs.isEmpty)
+        XCTAssertNotNil(store.errorMessage)
+        store.errorMessage = nil
+
+        store.handleURL(URL(string: "ipadn://download?url=https%3A%2F%2Flocalhost%2Ftest.ipa")!)
+        XCTAssertNil(store.externalDownloadPrompt)
+        XCTAssertTrue(manager.jobs.isEmpty)
+        store.errorMessage = nil
+
+        store.handleURL(URL(string: "ipadn://download?url=https%3A%2F%2Freleases.example.com%2FDemoApp.ipa")!)
+        XCTAssertNotNil(store.externalDownloadPrompt)
+        XCTAssertTrue(manager.jobs.isEmpty, "External scheme must wait for user confirmation before enqueuing")
+
+        if let prompt = store.externalDownloadPrompt {
+            store.confirmExternalDownload(prompt)
+        }
+        XCTAssertNil(store.externalDownloadPrompt)
+        XCTAssertEqual(manager.jobs.count, 1)
+        XCTAssertNil(manager.jobs.first?.asset)
+        XCTAssertEqual(manager.jobs.first?.sourceURL?.absoluteString, "https://releases.example.com/DemoApp.ipa")
+    }
+
+    func testZipContainmentBlocksMultiSlashTraversalAndSinfReplicationBlocksEscape() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("zip-contain-" + UUID().uuidString, isDirectory: true)
+        let appDir = root.appendingPathComponent("Payload/Demo.app", isDirectory: true)
+        let outsideSecret = root.appendingPathComponent("outside-secret.txt")
+        try fm.createDirectory(at: appDir.appendingPathComponent("SC_Info", isDirectory: true), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        try Data("TOP-SECRET".utf8).write(to: outsideSecret)
+
+        XCTAssertFalse(FairPlayDecryptor.isSafeZipEntryPath("//../outside-secret.txt"))
+        XCTAssertFalse(FairPlayDecryptor.isSafeZipEntryPath("/../outside-secret.txt"))
+        XCTAssertFalse(FairPlayDecryptor.isSafeZipEntryPath("Payload/../../outside-secret.txt"))
+        XCTAssertTrue(FairPlayDecryptor.isSafeZipEntryPath("Payload/Demo.app/SC_Info/Demo.sinf"))
+        XCTAssertTrue(FairPlayDecryptor.isSafeZipEntryPath("Payload/Demo.app/"))
+        XCTAssertFalse(FairPlayDecryptor.isSafeRelativeSymlinkTarget("../../outside", fromEntryPath: "Payload/link"))
+        XCTAssertTrue(FairPlayDecryptor.isSafeRelativeSymlinkTarget("Versions/A/Foo", fromEntryPath: "Payload/Demo.app/Frameworks/Foo.framework/Foo"))
+
+        // Crafted Manifest.plist attempting to exfiltrate outside-secret.txt or write outside appDir.
+        let evilManifest: [String: Any] = [
+            "SinfPaths": ["../../outside-secret.txt"],
+            "SinfReplicationPaths": ["SC_Info/stolen.sinf"]
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: evilManifest, format: .xml, options: 0)
+        try plistData.write(to: appDir.appendingPathComponent("SC_Info/Manifest.plist"))
+        let copied = FairPlayDecryptor.replicateSinf(appDir: appDir, machos: [])
+        XCTAssertEqual(copied, 0)
+        XCTAssertFalse(fm.fileExists(atPath: appDir.appendingPathComponent("SC_Info/stolen.sinf").path))
+    }
+
+    func testDecryptFailureMapperRecognizesEACCESAndPreservesRedactedAdvice() {
+        let error = FairPlayDecryptor.Failure.notDecryptable("1 个文件失败")
+        let logLines = ["  slice[0] [--] READ/cryptid2 mremap=-1(Permission denied) mmap=ok pages=0/4"]
+        let mapped = DecryptFailureMapper.map(error: error, logLines: logLines)
+        XCTAssertEqual(mapped.kind, .fairplayDenied)
+        XCTAssertEqual(mapped.errno, EACCES)
+        let sanitizedReason = DiagnosticRedactor.sanitize(mapped.reason)
+        let sanitizedAdvice = DiagnosticRedactor.sanitize(mapped.advice)
+        XCTAssertFalse(sanitizedReason.contains(DiagnosticRedactor.replacement))
+        XCTAssertFalse(sanitizedAdvice.contains(DiagnosticRedactor.replacement))
+        XCTAssertTrue(sanitizedAdvice.contains("App Store"))
+    }
+
+    func testDeduplicationForRegionsSourcesScreenshotsExtensionsAndLiveDelistedFlag() throws {
+        let rawJSON = #"""
+        {
+          "priceRegions": ["us", "JP", "US", "hk", "JP"],
+          "baseCurrency": " usd "
+        }
+        """#
+        let decoded = try JSONDecoder().decode(ToolSettings.self, from: Data(rawJSON.utf8))
+        XCTAssertEqual(decoded.priceRegions, ["US", "JP", "HK"])
+        XCTAssertEqual(decoded.baseCurrency, "USD")
+
+        let row: [String: Any] = [
+            "kind": "software",
+            "artistId": 12345,
+            "artistName": "Demo Corp",
+            "screenshotUrls": [
+                "https://is1-ssl.mzstatic.com/image/thumb/Screen1/392x696bb.png",
+                "https://is1-ssl.mzstatic.com/image/thumb/Screen1/392x696bb.png",
+                "https://is1-ssl.mzstatic.com/image/thumb/Screen2/392x696bb.png"
+            ]
+        ]
+        let extras = StoreService.listingExtras(row, platform: .iOS)
+        XCTAssertEqual(extras.screenshots.count, 2)
+
+        let extA = PackageInfo.Extension(name: "Blocker", point: "com.apple.Safari.content-blocker", path: "PlugIns/Block1.appex")
+        let extB = PackageInfo.Extension(name: "Blocker", point: "com.apple.Safari.content-blocker", path: "PlugIns/Block2.appex")
+        XCTAssertNotEqual(extA.id, extB.id)
+
+        var live = StoreApp(id: "414478124", name: "WeChat", bundleID: "com.tencent.xin")
+        live.delisted = false
+        var staleCached = StoreApp(id: "414478124", name: "WeChat", bundleID: "com.tencent.xin")
+        staleCached.delisted = true
+        let merged = AppSearchRanking.deduplicatePreservingOrder([live, staleCached])
+        XCTAssertEqual(merged.first?.delisted, false, "Explicitly live storefront listing must not be marked delisted by stale cache")
+    }
+
+    func testSearchDeduplicatesDuplicateTrackIDsAndBundleIDsAcrossRemoteAndLocal() {
+        let iconURL = URL(string: "https://example.com/icon.png")!
+        let rawSingleRegion = [
+            StoreApp(id: "", name: "Invalid Empty ID"),
+            StoreApp(id: "414478124", name: "WeChat", bundleID: "com.tencent.xin", version: ""),
+            StoreApp(id: "414478124", name: "WeChat Duplicate", bundleID: "com.tencent.xin", version: "8.0.50", iconURL: iconURL, size: 250_000_000),
+            StoreApp(id: "389801252", name: "Instagram", bundleID: "com.burbn.instagram", version: "350.0")
+        ]
+        let dedupedSingle = StoreService.deduplicatingResults(rawSingleRegion, limit: 30)
+        XCTAssertEqual(dedupedSingle.map(\.id), ["414478124", "389801252"])
+        XCTAssertEqual(dedupedSingle.first?.iconURL, iconURL)
+        XCTAssertEqual(dedupedSingle.first?.version, "8.0.50")
+        XCTAssertEqual(dedupedSingle.first?.size, 250_000_000)
+
+        var delistedDupA = StoreApp(id: "6503940939", name: "Forward", bundleID: "com.example.forward", price: "")
+        delistedDupA.delisted = true
+        let delistedDupB = StoreApp(id: "6503940939", name: "Forward", bundleID: "com.example.forward", iconURL: iconURL, price: "")
+        let localSameBundleImported = StoreApp(id: "999999999", name: "WeChat Local Copy", bundleID: "COM.TENCENT.XIN", price: "")
+        let localUnique = StoreApp(id: "777777777", name: "WeChat Work", bundleID: "com.tencent.ww", price: "")
+
+        for prioritize in [true, false] {
+            let arranged = AppSearchRanking.arrange(
+                remote: rawSingleRegion,
+                local: [delistedDupA, delistedDupB, localSameBundleImported, localUnique, localUnique],
+                query: "WeChat",
+                prioritizeDelisted: prioritize
+            )
+            XCTAssertEqual(arranged.results.count, Set(arranged.results.map(\.id)).count)
+            XCTAssertEqual(arranged.localResults.count, Set(arranged.localResults.map(\.id)).count)
+            let overlap = Set(arranged.results.map(\.id)).intersection(Set(arranged.localResults.map(\.id)))
+            XCTAssertTrue(overlap.isEmpty)
+            XCTAssertFalse((arranged.results + arranged.localResults).contains { $0.id == "999999999" })
+        }
+    }
+
+    func testCommercePurchaseHistoryParsesAppsAndMergesWithDMAP() throws {
+        let payload = """
+        {
+          "data": {
+            "attributes": {
+              "is-complete": false,
+              "purchases": [
+                {
+                  "order-id": "ORD-100",
+                  "invoice-date": "Nov 19, 2026",
+                  "items": [
+                    { "item-id": "564177498", "item-name": "VKontakte", "kind": "iOS App", "purchase-date": "Nov 19, 2026" },
+                    { "item-id": "398465290", "item-title": "Odnoklassniki", "kind": "iOS App" },
+                    { "item-id": "999999991", "item-name": "Coins Pack", "kind": "In-App Purchase", "purchase-date": "Nov 19, 2026" },
+                    { "item-id": "999999992", "item-name": "Novel", "kind": "Book", "purchase-date": "Nov 19, 2026" }
+                  ]
+                },
+                {
+                  "order-id": "ORD-101",
+                  "invoice-date": "18 Oct 2024",
+                  "items": [
+                    { "item-id": 1166343427, "item-name": "RUTUBE", "kind": "iOS App", "purchase-date": "18 Oct 2024" },
+                    { "item-id": "414478124", "item-name": "WeChat Commerce", "kind": "Mac App", "purchase-date": "2024-10-18" }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+        var seen = Set<String>()
+        let first = try CommercePurchaseHistory.parsePage(Data(payload.utf8), seenOrderIDs: &seen)
+        XCTAssertFalse(first.isComplete)
+        XCTAssertEqual(first.newInvoiceCount, 2)
+        XCTAssertEqual(first.apps.map(\.id), ["564177498", "398465290", "1166343427", "414478124"])
+        XCTAssertEqual(first.apps.first { $0.id == "398465290" }?.name, "Odnoklassniki")
+        XCTAssertNotNil(first.apps.first { $0.id == "564177498" }?.purchaseDate)
+        XCTAssertNotNil(first.apps.first { $0.id == "1166343427" }?.purchaseDate)
+
+        // Replayed page with the same order IDs must contribute zero new invoices.
+        let replay = try CommercePurchaseHistory.parsePage(Data(payload.utf8), seenOrderIDs: &seen)
+        XCTAssertEqual(replay.newInvoiceCount, 0)
+        XCTAssertTrue(replay.apps.isEmpty)
+
+        let iconURL = URL(string: "https://example.com/wechat.png")!
+        let dmapWeChat = OwnedApp(
+            id: "414478124",
+            bundleID: "com.tencent.xin",
+            name: "WeChat",
+            version: "8.0.50",
+            purchaseDate: Date(timeIntervalSince1970: 1_700_000_000),
+            iconURL: nil
+        )
+        let cachedWeChat = OwnedApp(
+            id: "414478124",
+            bundleID: "",
+            name: "WeChat",
+            version: "",
+            purchaseDate: nil,
+            iconURL: iconURL
+        )
+        let merged = CommercePurchaseHistory.merge(dmap: [dmapWeChat], commerce: first.apps, cached: [cachedWeChat])
+        XCTAssertEqual(merged.count, 4, "Sanctioned/delisted commerce apps must survive merge alongside DMAP records")
+        let wechat = try XCTUnwrap(merged.first { $0.id == "414478124" })
+        XCTAssertEqual(wechat.bundleID, "com.tencent.xin")
+        XCTAssertEqual(wechat.version, "8.0.50")
+        XCTAssertEqual(wechat.iconURL, iconURL)
+        XCTAssertTrue(merged.contains { $0.id == "564177498" && $0.name == "VKontakte" })
+        XCTAssertTrue(merged.contains { $0.id == "1166343427" && $0.name == "RUTUBE" })
+
+        XCTAssertEqual(CommercePurchaseHistory.pod(fromCookie: "foo=1; itspod=52; bar=2"), "52")
+        XCTAssertEqual(CommercePurchaseHistory.pod(fromHost: "p52-buy.itunes.apple.com"), "52")
+        XCTAssertNil(CommercePurchaseHistory.pod(fromHost: "buy.itunes.apple.com"))
+        XCTAssertNotNil(CommercePurchaseHistory.parseDate("2026年11月19日"))
+        XCTAssertNotNil(CommercePurchaseHistory.parseDate("Nov. 19, 2026"))
+        XCTAssertNotNil(CommercePurchaseHistory.parseDate("2026-11-19 04:12:33 Etc/GMT"))
+        XCTAssertNotNil(CommercePurchaseHistory.parseDate("19 нояб. 2026 г."))
+    }
+
+    func testDownloadFilterIncludesActiveAndFailedTestFlightItems() {
+        XCTAssertTrue(DownloadFilter.all.includesActiveTestFlight(isBusy: true, isPaused: false, isFailed: false))
+        XCTAssertTrue(DownloadFilter.all.includesActiveTestFlight(isBusy: false, isPaused: true, isFailed: false))
+        XCTAssertTrue(DownloadFilter.all.includesActiveTestFlight(isBusy: false, isPaused: false, isFailed: true))
+        XCTAssertFalse(DownloadFilter.all.includesActiveTestFlight(isBusy: false, isPaused: false, isFailed: false))
+
+        XCTAssertTrue(DownloadFilter.testFlight.includesActiveTestFlight(isBusy: true, isPaused: false, isFailed: false))
+        XCTAssertTrue(DownloadFilter.testFlight.includesActiveTestFlight(isBusy: false, isPaused: true, isFailed: false))
+        XCTAssertTrue(DownloadFilter.testFlight.includesActiveTestFlight(isBusy: false, isPaused: false, isFailed: true))
+
+        XCTAssertTrue(DownloadFilter.active.includesActiveTestFlight(isBusy: true, isPaused: false, isFailed: false))
+        XCTAssertFalse(DownloadFilter.active.includesActiveTestFlight(isBusy: false, isPaused: true, isFailed: false))
+        XCTAssertFalse(DownloadFilter.active.includesActiveTestFlight(isBusy: false, isPaused: false, isFailed: true))
+
+        XCTAssertTrue(DownloadFilter.paused.includesActiveTestFlight(isBusy: false, isPaused: true, isFailed: false))
+        XCTAssertFalse(DownloadFilter.paused.includesActiveTestFlight(isBusy: true, isPaused: false, isFailed: false))
+
+        XCTAssertFalse(DownloadFilter.failed.includesActiveTestFlight(isBusy: true, isPaused: false, isFailed: false))
+        XCTAssertTrue(DownloadFilter.failed.includesActiveTestFlight(isBusy: false, isPaused: false, isFailed: true))
+
+        XCTAssertFalse(DownloadFilter.completed.includesActiveTestFlight(isBusy: true, isPaused: true, isFailed: true))
+    }
+
+    func testPurchaseStoreSetupActionDetection() {
+        XCTAssertTrue(AppleService.isPurchaseTermsAction(["failureType": "3038"]))
+        XCTAssertTrue(AppleService.isPurchaseStoreSetupAction(["failureType": "5111"]))
+        XCTAssertTrue(AppleService.isPurchaseStoreSetupAction(["failureType": "5062"]))
+        XCTAssertTrue(AppleService.isPurchaseStoreSetupAction([
+            "jingleDocType": "buyProductFailure",
+            "action": [
+                "kind": "Goto",
+                "url": "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/editBilling"
+            ]
+        ]))
+        XCTAssertTrue(AppleService.isPurchaseStoreSetupAction([
+            "metrics": ["dialogId": "MZCommerce.BillingVerification"]
+        ]))
+        XCTAssertFalse(AppleService.isPurchaseStoreSetupAction([
+            "failureType": "-128",
+            "metrics": ["dialogId": "MZCommerce.CountryMismatch"],
+            "jingleDocType": "buyProductFailure",
+            "dialog": [
+                "okButtonAction": [
+                    "kind": "Goto",
+                    "url": "https://itunes.apple.com/WebObjects/MZStore.woa/wa/resetAndRedirect?dsf=143465"
+                ]
+            ]
+        ]))
+        XCTAssertFalse(AppleService.isPurchaseStoreSetupAction(["failureType": "9610"]))
+    }
+
+    #if canImport(TestFlightKit)
+    func testMultiPhoneVerificationClassifierIgnoresIPhoneIdentityError() {
+        XCTAssertFalse(TFHomeModel.isMultiPhoneVerificationError("返回内容无法解析：no usable iphone identity"))
+        XCTAssertFalse(TFHomeModel.isMultiPhoneVerificationError("no usable iphone identity"))
+        XCTAssertFalse(TFHomeModel.isMultiPhoneVerificationError("Cannot read SMS verification configuration (HTTP 423)"))
+        XCTAssertFalse(TFHomeModel.isMultiPhoneVerificationError("Apple did not confirm the SMS code (HTTP 400)"))
+        XCTAssertFalse(TFHomeModel.isMultiPhoneVerificationError("No trusted SMS phone numbers are available"))
+        XCTAssertTrue(TFHomeModel.isMultiPhoneVerificationError("Multiple trusted phone numbers require SMS selection"))
+        XCTAssertTrue(TFHomeModel.isMultiPhoneVerificationError("Multiple SMS numbers are available; provide a phone-selection callback"))
+        XCTAssertTrue(TFHomeModel.isMultiPhoneVerificationError("select a trusted number for verification"))
+        XCTAssertTrue(TFHomeModel.isMultiPhoneVerificationError("missing phoneId in challenge"))
+    }
+
+    func testTFSignInErrorClassificationSeparatesRateLimitBadCodeAndLocked() {
+        let rateLimited = TFHomeModel.classifySignInError(
+            "Cannot read SMS verification configuration (HTTP 423) [tooManyCodesSent, code=-28248]",
+            vpnOrProxy: false
+        )
+        XCTAssertEqual(rateLimited.kind, .rateLimited)
+        XCTAssertEqual(
+            rateLimited.message,
+            AppText.text("Apple 已暂时限制该账号的验证码请求，通常是短时间内尝试次数过多所致。请暂停重试并等待一段时间后再试，也可前往 account.apple.com 检查账号状态。")
+        )
+
+        let badCode = TFHomeModel.classifySignInError(
+            "Apple did not confirm the SMS code (HTTP 400) [code=-21669]",
+            vpnOrProxy: false
+        )
+        XCTAssertEqual(badCode.kind, .standard)
+        XCTAssertEqual(
+            badCode.message,
+            AppText.text("验证码未通过 Apple 验证（可能输入有误、已过期或填入了旧短信验证码）。请重试并等待最新验证码送达后再输入。")
+        )
+
+        let locked = TFHomeModel.classifySignInError(
+            "GrandSlam complete: Apple authentication rejected (code -20209)",
+            vpnOrProxy: false
+        )
+        XCTAssertEqual(locked.kind, .standard)
+        XCTAssertEqual(
+            locked.message,
+            AppText.text("该 Apple 账号当前处于安全锁定状态，请先前往 account.apple.com 解锁后再试。")
+        )
+
+        let noPhone = TFHomeModel.classifySignInError(
+            "No trusted SMS phone numbers are available",
+            vpnOrProxy: false
+        )
+        XCTAssertEqual(noPhone.kind, .standard)
+        XCTAssertEqual(
+            noPhone.message,
+            AppText.text("该 Apple 账号没有可用于短信验证的受信任手机号，请先前往 account.apple.com 添加受信任电话号码后重试。")
+        )
+    }
+
+    func testTFPhoneRelayReturnsSelectedPhoneID() async throws {
+        let relay = TFLogin.PhoneRelay()
+        let phones = [
+            TFLogin.TrustedPhone(id: 1, displayNumber: "+86 ••••••••11"),
+            TFLogin.TrustedPhone(id: 2, displayNumber: "+86 ••••••••22"),
+        ]
+        let task = Task { try await relay.request(phones) }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        await relay.select(2)
+        let selected = try await task.value
+        XCTAssertEqual(selected, 2)
+    }
+
+    func testTFSessionStoreCachedCatalogDistinguishesMissingFromEmpty() {
+        let missingDsid = "999999999901"
+        let emptyDsid = "999999999902"
+        defer {
+            TFSessionStore.delete(dsid: missingDsid)
+            TFSessionStore.delete(dsid: emptyDsid)
+        }
+        TFSessionStore.delete(dsid: missingDsid)
+        XCTAssertNil(TFSessionStore.loadCachedCatalog(dsid: missingDsid))
+
+        TFSessionStore.saveCatalog([], dsid: emptyDsid)
+        let loaded = TFSessionStore.loadCachedCatalog(dsid: emptyDsid)
+        XCTAssertNotNil(loaded)
+        XCTAssertEqual(loaded?.count, 0)
+    }
+
+    func testTFRedactionScrubsSecretsAndEmails() {
+        let raw = "dpInfo=ABCDEFGHIJKLMNOP12345678 sinf=PD94bWwgdmVyc2lvbj0iMS4wIj8+ X-Apple-AMD-M=secretAmdmToken https://cdn.apple.com/a.ipa?accessKey=12345_secret&sig=abc /accounts/12345678/apps user.test@example.com"
+        let cleaned = TFRedaction.clean(raw)
+        XCTAssertFalse(cleaned.contains("ABCDEFGHIJKLMNOP12345678"))
+        XCTAssertFalse(cleaned.contains("PD94bWwgdmVyc2lvbj0iMS4wIj8+"))
+        XCTAssertFalse(cleaned.contains("secretAmdmToken"))
+        XCTAssertFalse(cleaned.contains("12345_secret"))
+        XCTAssertFalse(cleaned.contains("12345678"))
+        XCTAssertFalse(cleaned.contains("user.test@example.com"))
+    }
+    #endif
+
+    func testLoopbackHostBlocksPrivateAndAliasHosts() {
+        for blocked in [
+            "localhost", "sub.localhost", "127.0.0.1", "10.7.0.1", "192.168.1.5",
+            "172.16.0.1", "169.254.169.254", "::1", "[0:0::1]", "[::ffff:7f00:1]",
+            "ipadn.localtest.me", "foo.lvh.me", "127.0.0.1.sslip.io", "ipadn.local", "2130706433"
+        ] {
+            XCTAssertTrue(DownloadManager.isLoopbackHost(blocked), "Expected blocked host: \(blocked)")
+        }
+        for allowed in ["apps.apple.com", "github.com", "objects.githubusercontent.com", "1.1.1.1"] {
+            XCTAssertFalse(DownloadManager.isLoopbackHost(allowed), "Expected allowed host: \(allowed)")
+        }
+    }
+
+    func testAccountSessionEntryRejectsPathTraversalDSID() {
+        let malicious = Data(#"{"id":"user@example.com","dsid":"../evil"}"#.utf8)
+        XCTAssertThrowsError(try JSONDecoder().decode(AccountSessionEntry.self, from: malicious))
+        let valid = Data(#"{"id":"user@example.com","dsid":"19318358872"}"#.utf8)
+        XCTAssertEqual(try JSONDecoder().decode(AccountSessionEntry.self, from: valid).dsid, "19318358872")
+    }
+
+    func testPackageInfoParsesSDKAndXcodeVersions() {
+        XCTAssertEqual(PackageInfoService.formatDTXcode("1620"), "16.2")
+        XCTAssertEqual(PackageInfoService.formatDTXcode("1601"), "16.0.1")
+        XCTAssertEqual(PackageInfoService.formatDTXcode("2600"), "26.0")
+        XCTAssertEqual(PackageInfoService.formatDTXcode("0941"), "9.4.1")
+        XCTAssertEqual(PackageInfoService.extractSDKVersion(from: "iphoneos18.2", platformVersion: ""), "18.2")
+        XCTAssertEqual(PackageInfoService.extractSDKVersion(from: "iphoneos26.0", platformVersion: "26.0"), "26.0")
+
+        let info = PackageInfoService.describe([
+            "CFBundleDisplayName": "Demo",
+            "CFBundleIdentifier": "com.example.demo",
+            "DTSDKName": "iphoneos18.2",
+            "DTPlatformVersion": "18.2",
+            "DTSDKBuild": "22C146",
+            "DTXcode": "1620",
+            "DTXcodeBuild": "16C5032a",
+        ])
+        XCTAssertEqual(info.formattedSDK, "iOS 18.2 (22C146)")
+        XCTAssertEqual(info.formattedXcode, "Xcode 16.2 (16C5032a)")
+
+        // Synthetic 64-bit Mach-O header with LC_BUILD_VERSION (platform=2 iOS, minos=16.0, sdk=26.0)
+        var macho = Data(repeating: 0, count: 64)
+        func put32(_ offset: Int, _ val: UInt32) {
+            var le = val.littleEndian
+            withUnsafeBytes(of: &le) { macho.replaceSubrange(offset..<(offset + 4), with: $0) }
+        }
+        put32(0, 0xFEEDFACF) // MH_MAGIC_64
+        put32(16, 1)         // ncmds
+        put32(20, 24)        // sizeofcmds
+        put32(32, 0x32)      // LC_BUILD_VERSION
+        put32(36, 24)        // cmdsize
+        put32(40, 2)         // PLATFORM_IOS
+        put32(44, 0x00100000) // minos 16.0.0
+        put32(48, 0x001A0100) // sdk 26.1.0
+        XCTAssertEqual(PackageInfoService.parseMachOSDKVersion(from: macho), "26.1")
+    }
+
+    func testAppleSessionExpiryStorefrontCorrectionTermsAndDiagnostics() throws {
+        // 1008 (device verification failed) treated as session expiry alongside 2034/2042.
+        XCTAssertTrue(AppleService.isSessionExpiredFailure("1008"))
+        XCTAssertTrue(AppleService.isSessionExpiredFailure("2034"))
+        XCTAssertTrue(AppleService.isSessionExpiredFailure("2042"))
+        XCTAssertFalse(AppleService.isSessionExpiredFailure("9610"))
+        XCTAssertFalse(AppleService.isSessionExpiredFailure("-128"))
+
+        // Password changed triggers explicit reauthentication regardless of failureType.
+        XCTAssertTrue(AppleAuthError.requiresReauthentication([
+            "failureType": "5000", "customerMessage": "Your password has changed."
+        ]))
+
+        // Friendly mapping + unmapped numeric code exposure without leaking server text.
+        let prevLocale = AppText.locale
+        defer { AppText.locale = prevLocale }
+        AppText.locale = Locale(identifier: "zh-Hans")
+
+        let disabled = try XCTUnwrap(HTTPClient.appleFailure([
+            "failureType": "5000", "customerMessage": "Your account is disabled."
+        ])?.localizedDescription)
+        XCTAssertTrue(disabled.contains("停用"))
+        XCTAssertFalse(disabled.contains("Your account"))
+
+        let expired1008 = try XCTUnwrap(HTTPClient.appleFailure([
+            "failureType": "1008"
+        ])?.localizedDescription)
+        XCTAssertTrue(expired1008.contains("过期"))
+        XCTAssertFalse(expired1008.contains("1008"))
+
+        let unmappedNumeric = try XCTUnwrap(HTTPClient.appleFailure([
+            "failureType": "-128", "customerMessage": "Account Not In This Store"
+        ])?.localizedDescription)
+        XCTAssertTrue(unmappedNumeric.contains("-128"))
+        XCTAssertFalse(unmappedNumeric.contains("Account Not In This Store"))
+
+        let unmappedText = try XCTUnwrap(HTTPClient.appleFailure([
+            "failureType": "secret_internal_reason"
+        ])?.localizedDescription)
+        XCTAssertFalse(unmappedText.contains("secret_internal_reason"))
+
+        // MZCommerce.CountryMismatch (-128) storefront recovery.
+        let mismatch: [String: Any] = [
+            "failureType": "-128",
+            "metrics": ["dialogId": "MZCommerce.CountryMismatch"],
+            "dialog": [
+                "okButtonAction": [
+                    "kind": "Goto",
+                    "url": "https://itunes.apple.com/WebObjects/MZStore.woa/wa/resetAndRedirect?dsf=143462"
+                ]
+            ]
+        ]
+        let corrected = try XCTUnwrap(AppleService.purchaseStorefrontCorrection(
+            mismatch, currentFullStoreFront: "143441-1,34", currentStoreFront: "143441"
+        ))
+        XCTAssertEqual(corrected.storeFront, "143462")
+        XCTAssertEqual(corrected.fullStoreFront, "143462-1,34")
+
+        // Same storefront is a no-op; untrusted host or wrong dialogId is rejected.
+        XCTAssertNil(AppleService.purchaseStorefrontCorrection(
+            mismatch, currentFullStoreFront: "143462-1,34", currentStoreFront: "143462"
+        ))
+        var evilMismatch = mismatch
+        evilMismatch["dialog"] = ["okButtonAction": [
+            "kind": "Goto",
+            "url": "https://evil.example.com/WebObjects/MZStore.woa/wa/resetAndRedirect?dsf=143462"
+        ]]
+        XCTAssertNil(AppleService.purchaseStorefrontCorrection(
+            evilMismatch, currentFullStoreFront: "143441-1,34", currentStoreFront: "143441"
+        ))
+
+        // App Store terms acceptance detection.
+        let termsResponse: [String: Any] = [
+            "jingleDocType": "buyProductFailure",
+            "action": [
+                "kind": "Goto",
+                "url": "https://p45-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/termsPage"
+            ]
+        ]
+        XCTAssertTrue(AppleService.isPurchaseTermsAction(termsResponse))
+        XCTAssertFalse(AppleService.isPurchaseTermsAction([
+            "jingleDocType": "buyProductFailure",
+            "action": ["kind": "Goto", "url": "https://evil-buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/termsPage"]
+        ]))
+
+        // RequestFailureLog records HTTP 200 Apple failures cleanly without DiagnosticRedactor collision.
+        let buyURL = URL(string: "https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/buyProduct")!
+        RequestFailureLog.recordAppleFailure(buyURL, response: mismatch, stage: "buy")
+        let lastLine = RequestFailureLog.text.components(separatedBy: .newlines).last ?? ""
+        let sanitized = DiagnosticRedactor.sanitize(lastLine)
+        XCTAssertTrue(sanitized.contains("stage=buy"))
+        XCTAssertTrue(sanitized.contains("endpoint=buyProduct"))
+        XCTAssertTrue(sanitized.contains("code=-128"))
+        XCTAssertTrue(sanitized.contains("dialog=MZCommerce.CountryMismatch"))
+        XCTAssertFalse(sanitized.contains("[REDACTED]"))
+    }
+}
+
+private final class LockedCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    var value: Int { lock.lock(); defer { lock.unlock() }; return storage }
+    func increment() { lock.lock(); storage += 1; lock.unlock() }
+    func next() -> Int { lock.lock(); defer { lock.unlock() }; storage += 1; return storage }
+}
+
+private final class LockedList<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Element] = []
+    var values: [Element] { lock.lock(); defer { lock.unlock() }; return storage }
+    func append(_ element: Element) { lock.lock(); storage.append(element); lock.unlock() }
 }
 

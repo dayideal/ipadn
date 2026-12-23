@@ -3,6 +3,9 @@ import Combine
 import Network
 import UserNotifications
 import UIKit
+#if canImport(TestFlightKit)
+import TestFlightKit
+#endif
 
 /// Progress has its own publisher: a byte counter must not invalidate every list.
 @MainActor
@@ -29,7 +32,7 @@ final class DownloadManager: NSObject, ObservableObject {
     static var sessionID: String {
         (Bundle.main.bundleIdentifier ?? "app.local.iPadn") + ".background.downloads"
     }
-    @Published private(set) var jobs: [DownloadJob] = []
+    @Published private(set) var jobs: [DownloadJob] = [] { didSet { updateInstallKeepAlive() } }
     @Published var storageError: String?
     @Published private(set) var discoveryWarning: String?
     /// The last save failed (for example, the disk is full); cleared by the next successful save.
@@ -66,6 +69,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private var catalogArtworkAttempted = Set<UUID>()
     private var iconSizeChecked = Set<UUID>()
     private var olderIconRetried = Set<UUID>()
+    private var packageIconCache: [UUID: Bool] = [:]
     private var removalAfterCancel = Set<UUID>()
     private let persistQueue = DispatchQueue(label: "iPadn.download-jobs", qos: .utility)
     private var artworkCountry = "CN"
@@ -82,8 +86,140 @@ final class DownloadManager: NSObject, ObservableObject {
     private var cellularAllowed = false
     /// Downloads wait for Wi-Fi: the setting is on and only cellular is available.
     @Published private(set) var waitingForWiFi = false
+    /// External completed package (such as a TestFlight build) handed into the same
+    /// automatic-install pipeline (silent native install or install sheet).
+    struct ExternalAutoInstallTarget: Identifiable {
+        let id: UUID
+        let job: DownloadJob
+        let fileURL: URL
+        let iconURL: URL?
+        let isTestFlight: Bool
+        let onInstalled: (@MainActor () -> Void)?
+    }
+
     /// Finished downloads waiting for the install sheet to open.
     @Published var pendingAutoInstalls: [UUID] = []
+    /// Finished external downloads (e.g. TestFlight) waiting for the install sheet to open.
+    @Published var pendingExternalAutoInstalls: [ExternalAutoInstallTarget] = []
+    /// Install When Downloaded with native installation: no prompt is needed,
+    /// so finished downloads install by themselves, also in the background.
+    private var silentInstall = false
+    private var downloadLiveActivityEnabled = false
+    private var silentQueue: [UUID] = []
+    private var externalSilentTargets: [UUID: ExternalAutoInstallTarget] = [:]
+    private var silentInstallTask: Task<Void, Never>?
+    private var activeSilentAttemptTask: Task<NativeInstaller.Outcome, Error>?
+    private var silentCancelledIDs = Set<UUID>()
+    private var silentRunning = false { didSet { updateInstallKeepAlive() } }
+    @Published private(set) var isLoaded = false
+    /// iOS suspends iPadn soon after it leaves the screen, which would stop
+    /// silent installs and freeze the Dynamic Island percentage until iPadn
+    /// is opened again. Keep running while a Live Activity download or silent
+    /// auto-install is actively in progress.
+    private let installKeepAlive = BackgroundKeepAlive(name: "iPadn auto install")
+    private var keepingAlive = false
+    func syncTestFlightKeepAlive() {
+        updateInstallKeepAlive()
+    }
+    func syncLiveActivityKeepAlive() {
+        updateInstallKeepAlive()
+    }
+    private func updateInstallKeepAlive() {
+        #if canImport(TestFlightKit)
+        let tfBusy = TFHomeModel.shared.hasBusyDownloads
+        let tfAutoInstallBusy = silentInstall && tfBusy
+        let tfForegroundBusy = TFHomeModel.shared.needsForegroundBackgroundKeepAlive
+        #else
+        let tfBusy = false
+        let tfAutoInstallBusy = false
+        let tfForegroundBusy = false
+        #endif
+        let hasActiveRegularDownload = jobs.contains { [.running, .processing].contains($0.status) }
+        let liveActivityBusy = downloadLiveActivityEnabled
+            && DownloadActivity.shared.hasActiveActivity
+            && (hasActiveRegularDownload || tfBusy)
+        let busy = liveActivityBusy || tfAutoInstallBusy || tfForegroundBusy || (silentInstall && (silentRunning || !silentQueue.isEmpty || !externalSilentTargets.isEmpty || jobs.contains { job in
+            [.running, .queued, .processing].contains(job.status)
+                && job.rawFormat == nil && job.protectedMacPackage != true && job.asset != nil
+        }))
+        guard busy != keepingAlive else { return }
+        keepingAlive = busy
+        InstallLog.shared.add(busy ? "keeping iPadn running for background download/install" : "background download/install keep-alive ended")
+        if busy { installKeepAlive.start() } else { installKeepAlive.stop() }
+    }
+    /// A line for iPadn's top notice while it is open (notifications only
+    /// appear in the background).
+    @Published var autoInstallNotice: String?
+    enum AutoInstallStage: Int, Equatable, Sendable { case connecting, uploading, installing }
+    /// The automatic installation in progress, for the Live Activity and downloads banner.
+    struct AutoInstallProgress: Equatable {
+        var id: UUID
+        var name: String
+        var fraction: Double
+        var canCancel: Bool = true
+        var stage: AutoInstallStage = .connecting
+        var hasProgress: Bool { stage != .connecting && fraction >= 0.005 }
+    }
+    enum AutoInstallCancelOutcome: Equatable { case idle, cancelled, irreversible }
+    @Published private(set) var autoInstalling: AutoInstallProgress?
+    #if DEBUG
+    func setAutoInstallingForTesting(_ progress: AutoInstallProgress?) { autoInstalling = progress }
+    func setWaitingAutoInstallForTesting(_ id: UUID, waiting: Bool) { markWaiting(id, waiting) }
+    func setInFlightAutoInstallForTesting(_ id: UUID?) { inFlightAutoInstallID = id?.uuidString }
+    func recoverInterruptedAutoInstallForTesting() { recoverInterruptedAutoInstall() }
+    #endif
+    /// The app just installed automatically (Live Activity "Installed").
+    @Published private(set) var autoInstalled: String?
+    /// The automatic installation that did not finish (Live Activity "Not installed").
+    @Published private(set) var autoInstallFailed: String?
+    /// The automatic installation stopped by the user so the Live Activity dismisses cleanly.
+    @Published private(set) var autoInstallCancelled: String?
+    /// A finished download about to be installed silently.
+    func waitsForSilentInstall(_ id: UUID) -> Bool { silentInstall && waitingInstalls.contains(id.uuidString) }
+    /// Finished downloads still waiting to be installed automatically. Kept
+    /// across launches: iOS can end iPadn in the background mid-install.
+    private static let autoInstallKey = "autoInstallWaiting"
+    private static let autoInstallInFlightKey = "autoInstallInFlight"
+    private var waitingInstalls: [String] {
+        get { LocalResources.defaults.stringArray(forKey: Self.autoInstallKey) ?? [] }
+        set { LocalResources.defaults.set(newValue, forKey: Self.autoInstallKey) }
+    }
+    private var inFlightAutoInstallID: String? {
+        get { LocalResources.defaults.string(forKey: Self.autoInstallInFlightKey) }
+        set {
+            if let newValue { LocalResources.defaults.set(newValue, forKey: Self.autoInstallInFlightKey) }
+            else { LocalResources.defaults.removeObject(forKey: Self.autoInstallInFlightKey) }
+        }
+    }
+    private func markWaiting(_ id: UUID, _ waiting: Bool) {
+        var list = waitingInstalls.filter { $0 != id.uuidString }
+        if waiting { list.append(id.uuidString) }
+        waitingInstalls = list
+    }
+
+    /// iPadn is in front: install what is still waiting, silently with
+    /// native installation, otherwise through the install sheet.
+    func resumeAutoInstalls() {
+        Task { @MainActor in
+            await loaded()
+            resumeWaitingInstalls()
+        }
+    }
+    private func resumeWaitingInstalls() {
+        guard autoInstall else { waitingInstalls = []; return }
+        for value in waitingInstalls {
+            guard let id = UUID(uuidString: value), jobs.contains(where: { $0.id == id && $0.status == .completed }) else {
+                if let id = UUID(uuidString: value) { markWaiting(id, false) } else { waitingInstalls = waitingInstalls.filter { $0 != value } }
+                continue
+            }
+            if silentInstall { installSilently(id) }
+            else {
+                // Other install methods ask once; cancelling that sheet is the answer.
+                markWaiting(id, false)
+                if !pendingAutoInstalls.contains(id) { pendingAutoInstalls.append(id) }
+            }
+        }
+    }
     /// The system download service could not write into iPadn's container
     /// (seen with some re-signed builds). Kept per app build: a new install
     /// or signature may behave differently, so it is checked again then.
@@ -101,12 +237,18 @@ final class DownloadManager: NSObject, ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.backgroundUnavailableKey)
         UserDefaults.standard.removeObject(forKey: Self.backgroundProbedKey)
         backgroundDownloadsUnavailable = false
+        #if canImport(TestFlightKit)
+        TFTransfer.preferForegroundSession = compatibleDownloadMode
+        #endif
         startBackgroundProbeIfNeeded()
     }
     private func markBackgroundUnavailable() {
         guard !backgroundDownloadsUnavailable else { return }
         backgroundDownloadsUnavailable = true
         UserDefaults.standard.set(Self.currentBuild, forKey: Self.backgroundUnavailableKey)
+        #if canImport(TestFlightKit)
+        TFTransfer.preferForegroundSession = true
+        #endif
     }
 
     // A tiny download through the system download service, once per install:
@@ -198,18 +340,23 @@ final class DownloadManager: NSObject, ObservableObject {
         if hasActive {
             if backgroundTaskID == .invalid {
                 backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "iPadn.foregroundDownload") { [weak self] in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if self.backgroundTaskID != .invalid {
-                            UIApplication.shared.endBackgroundTask(self.backgroundTaskID)
-                            self.backgroundTaskID = .invalid
-                        }
+                    let endNow = {
+                        guard let self, self.backgroundTaskID != .invalid else { return }
+                        let current = self.backgroundTaskID
+                        self.backgroundTaskID = .invalid
+                        UIApplication.shared.endBackgroundTask(current)
+                    }
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { endNow() }
+                    } else {
+                        DispatchQueue.main.sync { MainActor.assumeIsolated { endNow() } }
                     }
                 }
             }
         } else if backgroundTaskID != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            let current = backgroundTaskID
             backgroundTaskID = .invalid
+            UIApplication.shared.endBackgroundTask(current)
         }
     }
 
@@ -218,9 +365,24 @@ final class DownloadManager: NSObject, ObservableObject {
         super.init()
         jobs = previewJobs
         self.saveJobs = saveJobs
+        isLoaded = true
         // Screenshots never create a URLSession or start real transfers.
         tasks = activeTasks
         restoring = activeTasks.isEmpty
+    }
+    /// Isolated UI-test fixture: exercise the real row's processing/completed
+    /// transitions without a URLSession, file writes, notifications or install.
+    func completePreviewDownload(_ id: UUID) {
+        guard LocalResources.isPreview,
+              ProcessInfo.processInfo.arguments.contains("--completion-preview"),
+              let index = jobs.firstIndex(where: { $0.id == id && $0.status == .running }) else { return }
+        jobs[index].status = .processing
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, let index = self.jobs.firstIndex(where: { $0.id == id && $0.status == .processing }) else { return }
+            self.jobs[index].downloaded = self.jobs[index].expected
+            self.jobs[index].status = .completed
+        }
     }
     #endif
 
@@ -241,8 +403,25 @@ final class DownloadManager: NSObject, ObservableObject {
                 }.value
             } catch { storageError = AppText.text("任务文件读取失败；已保留原文件，请先导出诊断再处理。") + "\n" + error.localizedDescription }
             loadingJobs = false
+            recoverInterruptedAutoInstall()
             await restore()
+            isLoaded = true
             startBackgroundProbeIfNeeded()
+        }
+    }
+
+    /// If the previous launch terminated abnormally while NativeInstaller was
+    /// running, prevent an immediate silent auto-install crash loop on relaunch.
+    private func recoverInterruptedAutoInstall() {
+        guard let rawID = inFlightAutoInstallID else { return }
+        inFlightAutoInstallID = nil
+        guard let id = UUID(uuidString: rawID) else { return }
+        markWaiting(id, false)
+        if let job = jobs.first(where: { $0.id == id && $0.status == .completed }) {
+            let name = job.userFacingTitle
+            autoInstallFailed = name
+            autoInstallNotice = AppText.text("上次自动安装未完成，请在下载列表中重试 \(name)")
+            InstallLog.shared.add("cleared interrupted silent auto-install on launch: \(name)")
         }
     }
 
@@ -252,14 +431,33 @@ final class DownloadManager: NSObject, ObservableObject {
         notifications = settings.notifications
         artworkCountry = settings.store.country
         compatibleDownloadMode = settings.compatibleDownloadMode
+        #if canImport(TestFlightKit)
+        TFTransfer.preferForegroundSession = compatibleDownloadMode || backgroundDownloadsUnavailable
+        #endif
         autoInstall = settings.autoInstall
-        if !autoInstall { pendingAutoInstalls.removeAll() }
+        silentInstall = settings.autoInstall && settings.usesNativeInstallation
+        downloadLiveActivityEnabled = settings.downloadLiveActivity
+        if !autoInstall {
+            pendingAutoInstalls.removeAll()
+            pendingExternalAutoInstalls.removeAll()
+            silentQueue.removeAll()
+            externalSilentTargets.removeAll()
+            waitingInstalls = []
+            _ = cancelAutoInstall(nil)
+        } else if !silentInstall {
+            silentQueue.removeAll()
+            externalSilentTargets.removeAll()
+            for id in pendingAutoInstalls where waitsForSilentInstall(id) { markWaiting(id, false) }
+            waitingInstalls = []
+            _ = cancelAutoInstall(nil)
+        }
         wifiOnly = settings.wifiOnlyDownloads
         if wifiOnly { startPathMonitor() }
         applyNetworkRule()
         updateBackgroundTask()
         schedule()
         DownloadActivity.shared.attach(self, enabled: settings.downloadLiveActivity)
+        updateInstallKeepAlive()
     }
 
     private func startPathMonitor() {
@@ -325,6 +523,7 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
         for index in jobs.indices {
+            jobs[index].reconcileDispatchVersionFromMetadata()
             let id = jobs[index].id
             if jobs[index].status == .running && tasks[id] == nil { jobs[index].status = .paused }
             if jobs[index].status == .pausing { jobs[index].status = .paused }
@@ -334,13 +533,69 @@ final class DownloadManager: NSObject, ObservableObject {
             }
         }
         restoring = false
-        for job in jobs where job.status == .processing {
+        for job in jobs where job.status == .processing || job.status == .paused {
             if adoptFinishedPackage(job.id) { continue }
+            guard job.status == .processing else { continue }
             if FileManager.default.fileExists(atPath: LocalResources.stagingURL(job.id).path) { process(job.id) }
             else { fail(job.id, error: ToolError.message(AppText.text("下载文件丢失，请重试"))) }
         }
         discoverLocalFiles()
+        reconcileCompletedLocalizedNames()
         persist(); schedule()
+    }
+
+    /// Heals previously completed jobs whose `app.name` was overwritten by an ASCII Info.plist
+    /// fallback (e.g. "Kwai") when `iTunesMetadata.itemName` or `*.lproj/InfoPlist.strings`
+    /// carries the localized display name (e.g. "快手").
+    private func reconcileCompletedLocalizedNames() {
+        var needsZipCheck: [(UUID, URL)] = []
+        var changed = false
+        for index in jobs.indices where jobs[index].status == .completed && jobs[index].rawFormat == nil {
+            let current = jobs[index].app.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let plist = jobs[index].asset?.decodedMetadata {
+                let itemName = plistString(plist["itemName"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !itemName.isEmpty && itemName != current && (current.isEmpty || current.allSatisfy(\.isASCII)) {
+                    jobs[index].app.name = itemName
+                    changed = true
+                    continue
+                }
+            }
+            if (current.isEmpty || current.allSatisfy(\.isASCII)), let url = fileURL(jobs[index]) {
+                needsZipCheck.append((jobs[index].id, url))
+            }
+        }
+        if changed { persist() }
+        guard !needsZipCheck.isEmpty else { return }
+        Task { [weak self] in
+            var updates: [(UUID, String)] = []
+            for (id, url) in needsZipCheck {
+                if let inspected = await Task.detached(priority: .utility, operation: { try? PackageService.inspect(url) }).value {
+                    let resolved = inspected.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !resolved.isEmpty { updates.append((id, resolved)) }
+                }
+            }
+            guard let self, !updates.isEmpty else { return }
+            var mutated = false
+            for (id, name) in updates {
+                if let idx = self.jobs.firstIndex(where: { $0.id == id }),
+                   self.jobs[idx].app.name != name,
+                   name.contains(where: { !$0.isASCII }) {
+                    self.jobs[idx].app.name = name
+                    mutated = true
+                }
+            }
+            if mutated { self.persist() }
+        }
+    }
+
+    static func isSameDownloadVersion(_ lhs: StoreApp, _ rhs: StoreApp) -> Bool {
+        guard lhs.id == rhs.id else { return false }
+        let lhsExt = (lhs.externalVersionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rhsExt = (rhs.externalVersionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lhsExt.isEmpty && !rhsExt.isEmpty {
+            return lhsExt == rhsExt
+        }
+        return lhs.version == rhs.version
     }
 
     func enqueue(_ asset: DownloadAsset) throws {
@@ -348,7 +603,7 @@ final class DownloadManager: NSObject, ObservableObject {
         guard jobs.filter({ $0.status != .completed && $0.status != .failed }).count < maxQueued else {
             throw DownloadQueueLimitError()
         }
-        guard !jobs.contains(where: { $0.app.id == asset.app.id && $0.app.version == asset.app.version &&
+        guard !jobs.contains(where: { Self.isSameDownloadVersion($0.app, asset.app) &&
             $0.account == asset.account && ![.failed, .completed].contains($0.status) }) else {
             throw ToolError.message(AppText.text("这个版本已有下载任务"))
         }
@@ -413,8 +668,59 @@ final class DownloadManager: NSObject, ObservableObject {
         schedule()
     }
 
+    nonisolated static func isLoopbackHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[] \t\r\n")).lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host.isEmpty || host == "localhost" || host.hasSuffix(".localhost") || host == "ipadn.local" {
+            return true
+        }
+        // Reject known loopback wildcard DNS aliases (including iPadn's own local-cert domains).
+        for suffix in ["localtest.me", "lvh.me", "sslip.io", "nip.io"] {
+            if host == suffix || host.hasSuffix("." + suffix) { return true }
+        }
+        // Parse IPv4 / IPv6 numerically via inet_pton so alternate encodings ([::ffff:7f00:1], [0:0::1], etc.) cannot bypass.
+        var v4 = in_addr()
+        if inet_pton(AF_INET, host, &v4) == 1 {
+            let ip = UInt32(bigEndian: v4.s_addr)
+            let a = (ip >> 24) & 0xFF
+            let b = (ip >> 16) & 0xFF
+            if a == 0 || a == 127 || a == 10 { return true }
+            if a == 169 && b == 254 { return true }
+            if a == 172 && (16...31).contains(b) { return true }
+            if a == 192 && b == 168 { return true }
+            if a == 100 && (64...127).contains(b) { return true } // CGNAT / Tailscale
+            return false
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, host, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: &v6) { Array($0) }
+            if bytes.count == 16 {
+                let isUnspecified = bytes.allSatisfy { $0 == 0 }
+                let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+                let isUniqueLocal = (bytes[0] & 0xFE) == 0xFC
+                if isUnspecified || isLoopback || isLinkLocal || isUniqueLocal { return true }
+                // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+                let isMappedV4 = bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+                if isMappedV4 {
+                    let mapped = "\(bytes[12]).\(bytes[13]).\(bytes[14]).\(bytes[15])"
+                    return isLoopbackHost(mapped)
+                }
+            }
+        }
+        // Reject bare decimal/hex/octal IPv4 shorthand (e.g. 2130706433 or 0x7f000001).
+        if host.allSatisfy({ $0.isASCII && $0.isNumber }) || host.hasPrefix("0x") {
+            return true
+        }
+        return false
+    }
+
     func enqueueURL(_ url: URL) throws {
-        guard url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else { throw ToolError.message(AppText.text("请输入有效的下载链接")) }
+        guard url.scheme == "https",
+              let host = url.host, !host.isEmpty, !Self.isLoopbackHost(host),
+              url.user == nil, url.password == nil else {
+            throw ToolError.message(AppText.text("请输入有效的下载链接"))
+        }
         guard storageError == nil else { throw ToolError.message(storageError!) }
         guard jobs.filter({ $0.status != .completed && $0.status != .failed }).count < maxQueued else {
             throw DownloadQueueLimitError()
@@ -426,21 +732,66 @@ final class DownloadManager: NSObject, ObservableObject {
         requestNotifications(); schedule()
     }
 
+    func refreshFailedMacPackage(_ id: UUID, offer: MacPackageOffer) throws {
+        guard storageError == nil else { throw ToolError.message(storageError!) }
+        guard let index = jobs.firstIndex(where: { $0.id == id }),
+              jobs[index].status == .failed,
+              jobs[index].rawFormat == "pkg" else {
+            throw ToolError.message(AppText.text("此任务无法重试"))
+        }
+        if offer.protectedByApple {
+            guard MacPackageDecryptor.isAvailable else {
+                throw ToolError.message(AppText.text("当前版本不支持下载此 Mac 安装包"))
+            }
+            guard let dpInfo = offer.dpInfo, offer.hardwareID.count == 12 else {
+                throw ToolError.message(AppText.text("暂时无法下载 Mac 安装包，请重试"))
+            }
+            try MacPackageSecrets.save(.init(hardwareID: offer.hardwareID, dpInfo: dpInfo), for: id)
+        } else {
+            MacPackageSecrets.delete(id)
+        }
+        var next = jobs
+        if next[index].foregroundFallback == true || next[index].error?.contains("无法创建") == true {
+            fallbackForegroundIDs.insert(id)
+        }
+        if !offer.displayVersion.isEmpty {
+            next[index].app.version = offer.displayVersion
+        }
+        next[index].sourceURL = offer.downloadURL
+        next[index].protectedMacPackage = offer.protectedByApple ? true : nil
+        next[index].error = nil
+        let staged = FileManager.default.fileExists(atPath: LocalResources.stagingURL(id).path)
+        next[index].status = staged ? .processing : .queued
+        if !staged { next[index].downloaded = 0 }
+        try saveNewJobs(next)
+        try? FileManager.default.removeItem(at: LocalResources.resumeURL(id))
+        if staged { process(id) } else { schedule() }
+    }
+
     func refreshFailed(_ id: UUID, asset: DownloadAsset) throws {
         guard storageError == nil else { throw ToolError.message(storageError!) }
         guard let index = jobs.firstIndex(where: { $0.id == id }), jobs[index].status == .failed,
               jobs[index].account == asset.account, jobs[index].app.id == asset.app.id else {
             throw ToolError.message(AppText.text("账号已切换，请重新下载"))
         }
+        let existingExt = (jobs[index].app.externalVersionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let incomingExt = (asset.app.externalVersionID ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !existingExt.isEmpty && !incomingExt.isEmpty && existingExt != incomingExt {
+            throw ToolError.message(AppText.text("所选版本暂时无法下载，请换个版本重试"))
+        }
         var next = jobs
         if next[index].foregroundFallback == true || next[index].error?.contains("无法创建") == true {
             fallbackForegroundIDs.insert(id)
         }
-        next[index].asset = asset; next[index].sourceURL = asset.url; next[index].app = asset.app
+        var refreshedAsset = asset
+        if refreshedAsset.app.storeMarketingVersion == nil {
+            refreshedAsset.app.storeMarketingVersion = next[index].resolvedMarketingVersion
+        }
+        next[index].asset = refreshedAsset; next[index].sourceURL = refreshedAsset.url; next[index].app = refreshedAsset.app
         next[index].error = nil
         let staged = FileManager.default.fileExists(atPath: LocalResources.stagingURL(id).path)
         next[index].status = staged ? .processing : .queued
-        if !staged { next[index].downloaded = 0; next[index].expected = asset.app.size }
+        if !staged { next[index].downloaded = 0; next[index].expected = refreshedAsset.app.size }
         try saveNewJobs(next)
         try? FileManager.default.removeItem(at: LocalResources.resumeURL(id))
         if staged { process(id) } else { schedule() }
@@ -456,10 +807,26 @@ final class DownloadManager: NSObject, ObservableObject {
         guard tasks[id] == nil, let index = jobs.firstIndex(where: { $0.id == id }), let url = jobs[index].sourceURL else { return }
         LocalResources.ensureDirectoriesExist()
         let active = activeSession(for: id)
+        let usingBackground = (active === session)
         let task: URLSessionDownloadTask
-        if let resume = try? Data(contentsOf: LocalResources.resumeURL(id)), !resume.isEmpty {
+        let rawResume = try? Data(contentsOf: LocalResources.resumeURL(id))
+        let resumeCompatible: Bool = {
+            guard let rawResume, !rawResume.isEmpty else { return false }
+            // Background URLSession resume blobs contain NSURLSessionResumeInfoTempFileName /
+            // background identifier keys that fail when fed into an ephemeral/foreground session.
+            if !usingBackground,
+               let plist = try? PropertyListSerialization.propertyList(from: rawResume, format: nil) as? [String: Any],
+               let bgID = plist["NSURLSessionResumeInfoBackgroundIdentifier"] as? String, !bgID.isEmpty {
+                return false
+            }
+            return true
+        }()
+        if resumeCompatible, let resume = rawResume {
             task = active.downloadTask(withResumeData: resume)
         } else {
+            if rawResume != nil && !resumeCompatible {
+                try? FileManager.default.removeItem(at: LocalResources.resumeURL(id))
+            }
             var request = URLRequest(url: url)
             request.setValue(HTTPClient.userAgent, forHTTPHeaderField: "User-Agent")
             // Also holds while iPadn is suspended and cannot watch the network.
@@ -478,6 +845,7 @@ final class DownloadManager: NSObject, ObservableObject {
     /// Pauses a download; `requeue` puts it back in the queue instead.
     func pause(_ id: UUID, requeue: Bool = false) {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        transferMetrics.removeValue(forKey: id)
         if jobs[index].status == .queued { jobs[index].status = .paused; persist(); return }
         guard jobs[index].status == .running, let task = tasks[id] else { return }
         jobs[index].status = .pausing; persist()
@@ -487,6 +855,7 @@ final class DownloadManager: NSObject, ObservableObject {
                       self.tasks[id] === task else { return }
                 if let data = data { try? data.write(to: LocalResources.resumeURL(id), options: .atomic) }
                 self.tasks.removeValue(forKey: id)
+                self.transferMetrics.removeValue(forKey: id)
                 self.updateBackgroundTask()
                 // The byte count lives in the row's progress while running;
                 // keep it on the task so everything showing it stays right.
@@ -532,6 +901,14 @@ final class DownloadManager: NSObject, ObservableObject {
             removalAfterCancel.insert(id); cancelProcessing(id); return
         }
         guard job.status != .processing, job.status != .pausing else { throw ToolError.message(AppText.text("请等待当前文件处理或暂停完成后再删除")) }
+        switch prepareAutoInstallForRemoval(ids: [id]) {
+        case .irreversible:
+            throw ToolError.message(AppText.text("正在执行系统安装，完成前无法删除该任务。"))
+        case .cancelling:
+            throw ToolError.message(AppText.text("正在取消自动安装，请稍后重试删除。"))
+        case .clear:
+            break
+        }
         let file = fileURL(job)
         let removal = LocalResources.support.appendingPathComponent("\(id.uuidString).removing.ipa")
         if let file { try FileManager.default.moveItem(at: file, to: removal) }
@@ -550,21 +927,188 @@ final class DownloadManager: NSObject, ObservableObject {
         try? FileManager.default.removeItem(at: LocalResources.resumeURL(id))
         try? FileManager.default.removeItem(at: LocalResources.stagingURL(id))
         try? FileManager.default.removeItem(at: PackageIconService.cacheURL(id))
+        packageIconCache.removeValue(forKey: id)
         try? FileManager.default.removeItem(at: Self.decryptedURL(id))
         MacPackageSecrets.delete(id)
         catalogArtworkAttempted.remove(id)
         schedule()
     }
 
+    /// A swipe removes the durable task immediately but retains its files in
+    /// the existing crash-recoverable quarantine until Undo expires.
+    private struct UndoRemoval {
+        let created: Date
+        var expires: Date
+        let jobs: [(index: Int, job: DownloadJob)]
+        let resume: Set<UUID>
+        let files: [(aside: URL, original: URL)]
+    }
+    private var undoRemovals: [UUID: UndoRemoval] = [:]
+    private var undoRemovalTimers: [UUID: Task<Void, Never>] = [:]
+    @Published private(set) var recentlyRestoredIDs: Set<UUID> = []
+    private var restoredClearTask: Task<Void, Never>?
+
+    private func markRecentlyRestored(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        recentlyRestoredIDs.formUnion(ids)
+        restoredClearTask?.cancel()
+        restoredClearTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(900)) } catch { return }
+            self?.recentlyRestoredIDs.removeAll()
+        }
+    }
+
+    func removeReversibly(_ id: UUID) async throws -> (token: UUID, created: Date)? {
+        let token = UUID()
+        guard try await removeBatch([id], undoToken: token) > 0,
+              let receipt = undoRemovals[token] else { return nil }
+        return (token, receipt.created)
+    }
+
+    func removeBatchReversibly(_ ids: Set<UUID>) async throws -> (token: UUID, count: Int, created: Date)? {
+        guard !ids.isEmpty else { return nil }
+        let token = UUID()
+        let count = try await removeBatch(ids, undoToken: token)
+        guard count > 0, let receipt = undoRemovals[token] else { return nil }
+        return (token, count, receipt.created)
+    }
+
+    /// Consecutive swipes share the latest notice and five-second window.
+    func extendRemovalUndo(_ tokens: [UUID], until deadline: Date) {
+        for token in tokens where undoRemovals[token] != nil {
+            undoRemovals[token]?.expires = deadline
+            armRemovalUndo(token)
+        }
+    }
+
+    private func armRemovalUndo(_ token: UUID) {
+        undoRemovalTimers.removeValue(forKey: token)?.cancel()
+        guard let receipt = undoRemovals[token] else { return }
+        let delay = max(0, receipt.expires.timeIntervalSinceNow)
+        undoRemovalTimers[token] = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            self?.finishRemovalUndo(token)
+        }
+    }
+
+    private func finishRemovalUndo(_ token: UUID) {
+        guard let receipt = undoRemovals.removeValue(forKey: token) else { return }
+        undoRemovalTimers.removeValue(forKey: token)?.cancel()
+        for item in receipt.jobs { packageIconCache.removeValue(forKey: item.job.id) }
+        persistQueue.async {
+            for file in receipt.files { try? FileManager.default.removeItem(at: file.aside) }
+            for item in receipt.jobs {
+                let id = item.job.id
+                for url in [LocalResources.resumeURL(id), LocalResources.stagingURL(id), PackageIconService.cacheURL(id), Self.decryptedURL(id)] {
+                    try? FileManager.default.removeItem(at: url)
+                }
+                TemporaryExportSweeper.removeShareHardLink(for: id)
+                MacPackageSecrets.delete(id)
+            }
+        }
+    }
+
+    func undoRemoval(_ token: UUID) async throws {
+        try await undoRemovalGroup([token])
+    }
+
+    /// Claim the whole group before the first disk await. Otherwise the expiry
+    /// timer for a later receipt can delete its files while an earlier save runs.
+    func undoRemovalGroup(_ tokens: [UUID]) async throws {
+        guard removingIDs.isEmpty, !loadingJobs else { throw ToolError.message(AppText.text("正在保存任务，请稍后重试")) }
+        guard storageError == nil else { throw ToolError.message(storageError!) }
+        let now = Date()
+        var claimed: [(token: UUID, receipt: UndoRemoval)] = []
+        var seen = Set<UUID>()
+        let unique = tokens.filter { seen.insert($0).inserted }
+        for token in unique.reversed() {
+            guard let receipt = undoRemovals[token] else { continue }
+            guard now < receipt.expires else { finishRemovalUndo(token); continue }
+            guard !receipt.jobs.contains(where: { item in jobs.contains { $0.id == item.job.id } }) else { continue }
+            claimed.append((token, receipt))
+        }
+        guard !claimed.isEmpty else { return }
+        for item in claimed {
+            undoRemovals.removeValue(forKey: item.token)
+            undoRemovalTimers.removeValue(forKey: item.token)?.cancel()
+        }
+        let entries = claimed.flatMap { $0.receipt.jobs }
+        removingIDs = Set(entries.map { $0.job.id })
+        defer { removingIDs.removeAll(); persist(); schedule(); finishBackgroundIfReady() }
+        let insert: ([DownloadJob]) -> [DownloadJob] = { current in
+            var result = current
+            // Each receipt's indices describe the list at that deletion; undo
+            // deletions in reverse order rather than sorting across receipts.
+            for item in claimed {
+                for entry in item.receipt.jobs.sorted(by: { $0.index < $1.index }) {
+                    result.insert(entry.job, at: min(entry.index, result.count))
+                }
+            }
+            return result
+        }
+        let restored = insert(currentJobs), save = saveJobs
+        let moves = claimed.flatMap { $0.receipt.files }.map { ($0.aside, $0.original) }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                persistQueue.async {
+                    do {
+                        try DownloadRemovalTransaction.perform(moves) { try save(restored) }
+                        continuation.resume()
+                    } catch { continuation.resume(throwing: error) }
+                }
+            }
+            // Publish once, preserving unrelated updates delivered during I/O.
+            for entry in entries { packageIconCache.removeValue(forKey: entry.job.id) }
+            let restoredIDs = Set(entries.map(\.job.id))
+            jobs = insert(currentJobs)
+            markRecentlyRestored(restoredIDs)
+            for id in claimed.reduce(into: Set<UUID>(), { $0.formUnion($1.receipt.resume) }) { resume(id) }
+        } catch {
+            for item in claimed {
+                undoRemovals[item.token] = item.receipt
+                armRemovalUndo(item.token)
+            }
+            throw error
+        }
+    }
+
     /// One durable commit for a batch. Pause live transfers first; move packages
     /// aside and roll them back if the task-list write fails. Disk work is serial
     /// with earlier progress saves, and never runs on the main actor.
     func removeBatch(_ ids: Set<UUID>) async throws -> Int {
+        try await removeBatch(ids, undoToken: nil)
+    }
+
+    private func removeBatch(_ ids: Set<UUID>, undoToken: UUID?) async throws -> Int {
+        if undoToken != nil && (!removingIDs.isEmpty || loadingJobs) {
+            let queueDeadline = Date().addingTimeInterval(2)
+            while (!removingIDs.isEmpty || loadingJobs) && Date() < queueDeadline {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try Task.checkCancellation()
+        }
         guard removingIDs.isEmpty, !loadingJobs else { throw ToolError.message(AppText.text("正在保存任务，请稍后重试")) }
         guard storageError == nil else { throw ToolError.message(storageError!) }
         let selected = jobs.filter { ids.contains($0.id) }
         guard !selected.contains(where: { $0.status == .processing || $0.status == .pausing }) else {
             throw ToolError.message(AppText.text("请等待当前文件处理或暂停完成后再删除"))
+        }
+        switch prepareAutoInstallForRemoval(ids: ids) {
+        case .irreversible:
+            throw ToolError.message(AppText.text("正在执行系统安装，完成前无法删除该任务。"))
+        case .cancelling:
+            let cancelDeadline = Date().addingTimeInterval(3)
+            while let activeID = autoInstalling?.id, ids.contains(activeID), Date() < cancelDeadline {
+                if autoInstalling?.canCancel == false {
+                    throw ToolError.message(AppText.text("正在执行系统安装，完成前无法删除该任务。"))
+                }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            if let activeID = autoInstalling?.id, ids.contains(activeID) {
+                throw ToolError.message(AppText.text("自动安装尚在停止，请稍后重试删除。"))
+            }
+        case .clear:
+            break
         }
         for job in selected where job.status == .running { pause(job.id) }
         let deadline = Date().addingTimeInterval(15)
@@ -584,34 +1128,45 @@ final class DownloadManager: NSObject, ObservableObject {
         let files = targets.compactMap { job in fileURL(job).map { (job.id, $0) } }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             persistQueue.async {
-                var moved: [(URL, URL)] = []
-                do {
-                    for (id, file) in files {
-                        let aside = LocalResources.support.appendingPathComponent("\(id.uuidString).removing.ipa")
-                        try FileManager.default.moveItem(at: file, to: aside)
-                        moved.append((aside, file))
-                    }
-                    try save(next)
-                } catch {
-                    for (aside, file) in moved.reversed() { try? FileManager.default.moveItem(at: aside, to: file) }
-                    continuation.resume(throwing: error); return
+                let moves = files.map { id, file in
+                    (from: file, to: LocalResources.support.appendingPathComponent("\(id.uuidString).removing.ipa"))
                 }
-                for (aside, _) in moved { try? FileManager.default.removeItem(at: aside) }
-                for id in removed {
-                    for url in [LocalResources.resumeURL(id), LocalResources.stagingURL(id), PackageIconService.cacheURL(id), Self.decryptedURL(id)] {
-                        try? FileManager.default.removeItem(at: url)
+                do {
+                    try DownloadRemovalTransaction.perform(moves) { try save(next) }
+                } catch { continuation.resume(throwing: error); return }
+                if undoToken == nil {
+                    for move in moves { try? FileManager.default.removeItem(at: move.to) }
+                    for id in removed {
+                        for url in [LocalResources.resumeURL(id), LocalResources.stagingURL(id), PackageIconService.cacheURL(id), Self.decryptedURL(id)] {
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        TemporaryExportSweeper.removeShareHardLink(for: id)
+                        MacPackageSecrets.delete(id)
                     }
-                    MacPackageSecrets.delete(id)
                 }
                 continuation.resume()
             }
         }
+        if let undoToken {
+            let created = Date()
+            undoRemovals[undoToken] = UndoRemoval(created: created,
+                expires: created.addingTimeInterval(UndoNotice.duration),
+                jobs: currentJobs.enumerated().compactMap { index, job in
+                    removed.contains(job.id) ? (index, job) : nil
+                },
+                resume: Set(selected.filter { $0.status == .running }.map(\.id)),
+                files: files.map { id, original in
+                    (LocalResources.support.appendingPathComponent("\(id.uuidString).removing.ipa"), original)
+                })
+            armRemovalUndo(undoToken)
+        }
+        recentlyRestoredIDs.subtract(removed)
         jobs.removeAll { removed.contains($0.id) }
         for id in removed {
             tasks.removeValue(forKey: id)?.cancel()
             rowProgress.removeValue(forKey: id); transferMetrics.removeValue(forKey: id)
             progressPublishedAt.removeValue(forKey: id); fallbackForegroundIDs.remove(id)
-            catalogArtworkAttempted.remove(id)
+            catalogArtworkAttempted.remove(id); packageIconCache.removeValue(forKey: id)
         }
         updateBackgroundTask()
         return removed.count
@@ -634,7 +1189,19 @@ final class DownloadManager: NSObject, ObservableObject {
                 let destination = root.appendingPathComponent(name).standardizedFileURL
                 guard destination.deletingLastPathComponent() == root else { continue }
                 if !fm.fileExists(atPath: destination.path) { try fm.moveItem(at: aside, to: destination) }
-            } else { try? fm.removeItem(at: aside) }
+            } else {
+                try? fm.removeItem(at: aside)
+                for sidecar in [LocalResources.resumeURL(id), LocalResources.stagingURL(id),
+                                PackageIconService.cacheURL(id), Self.decryptedURL(id)] {
+                    try? fm.removeItem(at: sidecar)
+                }
+                TemporaryExportSweeper.removeShareHardLink(for: id)
+                MacPackageSecrets.delete(id)
+            }
+        }
+        // Sweep orphaned crash-interrupted `.received` and `.working.ipa` temp files.
+        for file in files where file.lastPathComponent.hasSuffix(".received") || file.lastPathComponent.hasSuffix(".working.ipa") {
+            try? fm.removeItem(at: file)
         }
     }
 
@@ -647,9 +1214,37 @@ final class DownloadManager: NSObject, ObservableObject {
         job.localFilename.flatMap(LocalResources.packageURL)
     }
 
+    /// The file to hand to the share sheet: named after the app and version
+    /// ("OneDrive 26.1.4.ipa") rather than the internal UUID. A hard link, so
+    /// it costs no space; the stored file itself is never renamed.
+    func exportURL(_ job: DownloadJob) -> URL? {
+        guard let file = fileURL(job) else { return nil }
+        let illegal = CharacterSet(charactersIn: "/\\:?%*|\"<>").union(.newlines).union(.controlCharacters)
+        let clean = { (s: String) in s.components(separatedBy: illegal).joined(separator: " ").trimmingCharacters(in: .whitespaces) }
+        let name = clean(job.app.name), version = clean(job.storeVersion)
+        let base = [name, version].filter { !$0.isEmpty }.joined(separator: " ")
+        guard !base.isEmpty else { return file }
+        let ext = file.pathExtension
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Share", isDirectory: true)
+            .appendingPathComponent(job.id.uuidString, isDirectory: true)
+        let target = folder.appendingPathComponent(String(base.prefix(120))).appendingPathExtension(ext)
+        do {
+            try? FileManager.default.removeItem(at: folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            do { try FileManager.default.linkItem(at: file, to: target) }
+            catch { try FileManager.default.copyItem(at: file, to: target) }
+            return target
+        } catch {
+            return file
+        }
+    }
+
     func packageIconURL(_ job: DownloadJob) -> URL? {
         let url = PackageIconService.cacheURL(job.id)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+        if let exists = packageIconCache[job.id] { return exists ? url : nil }
+        let exists = FileManager.default.fileExists(atPath: url.path)
+        packageIconCache[job.id] = exists
+        return exists ? url : nil
     }
 
     /// Packages whose icon scan has started but not finished.
@@ -657,7 +1252,11 @@ final class DownloadManager: NSObject, ObservableObject {
     func loadPackageIcons() async {
         guard !iconsLoading else { return }
         iconsLoading = true
-        defer { iconsLoading = false }
+        var pendingPersistCount = 0
+        defer {
+            if pendingPersistCount > 0 { persist() }
+            iconsLoading = false
+        }
         // A scan that ended the app last time is not tried again: the list
         // would otherwise end the app on every launch.
         var interrupted = Set(UserDefaults.standard.stringArray(forKey: Self.iconScanKey) ?? [])
@@ -667,7 +1266,8 @@ final class DownloadManager: NSObject, ObservableObject {
                let index = jobs.firstIndex(where: { $0.id == job.id }) {
                 jobs[index].packageIconScanned = true
                 if jobs[index].app.iconURL == nil { jobs[index].app.iconURL = jobs[index].asset?.app.iconURL }
-                persist()
+                pendingPersistCount += 1
+                if pendingPersistCount >= 8 { persist(); pendingPersistCount = 0 }
                 UserDefaults.standard.set(Array(interrupted), forKey: Self.iconScanKey)
                 continue
             }
@@ -686,8 +1286,10 @@ final class DownloadManager: NSObject, ObservableObject {
                 }.value
                 guard let index = jobs.firstIndex(where: { $0.id == job.id }) else {
                     try? FileManager.default.removeItem(at: PackageIconService.cacheURL(job.id))
+                    packageIconCache.removeValue(forKey: job.id)
                     continue
                 }
+                packageIconCache.removeValue(forKey: job.id)
                 jobs[index].packageIconScanned = true
                 interrupted.remove(job.id.uuidString)
                 UserDefaults.standard.set(Array(interrupted), forKey: Self.iconScanKey)
@@ -695,7 +1297,8 @@ final class DownloadManager: NSObject, ObservableObject {
                 if jobs[index].app.iconURL == nil {
                     jobs[index].app.iconURL = jobs[index].asset?.app.iconURL
                 }
-                persist()
+                pendingPersistCount += 1
+                if pendingPersistCount >= 8 { persist(); pendingPersistCount = 0 }
             }
             // Icons cached before small package PNGs were rejected: fall back to
             // the sharper store artwork.
@@ -703,6 +1306,7 @@ final class DownloadManager: NSObject, ObservableObject {
                job.displayApp(packageIcon: nil).iconURL != nil, !job.isOlderVersion,
                PackageIconService.pixelWidth(cached) < 180 {
                 try? FileManager.default.removeItem(at: cached)
+                packageIconCache[job.id] = false
                 objectWillChange.send()
             }
             // tvOS packages keep their icon in a layered asset catalog, and the
@@ -731,8 +1335,10 @@ final class DownloadManager: NSObject, ObservableObject {
                 // A download can be deleted while the artwork request is in flight.
                 guard let index = jobs.firstIndex(where: { $0.id == job.id }) else {
                     try? FileManager.default.removeItem(at: PackageIconService.cacheURL(job.id))
+                    packageIconCache.removeValue(forKey: job.id)
                     continue
                 }
+                packageIconCache.removeValue(forKey: job.id)
                 if tvArtwork != nil {
                     jobs[index].app.iconURL = artwork
                     jobs[index].appleTVArtwork = true
@@ -801,6 +1407,9 @@ final class DownloadManager: NSObject, ObservableObject {
                     return result
                 }.value
                 guard let index = self.jobs.firstIndex(where: { $0.id == id }) else { return }
+                self.transferMetrics.removeValue(forKey: id)
+                self.rowProgress.removeValue(forKey: id)
+                self.packageIconCache.removeValue(forKey: id)
                 self.jobs[index].localFilename = result.0
                 self.jobs[index].app = job.completing(with: result.1)
                 self.jobs[index].packageIconScanned = true
@@ -810,11 +1419,16 @@ final class DownloadManager: NSObject, ObservableObject {
                 try? FileManager.default.removeItem(at: LocalResources.stagingURL(id))
                 try? FileManager.default.removeItem(at: LocalResources.resumeURL(id))
                 if job.protectedMacPackage == true { MacPackageSecrets.delete(id) }
-                self.persist(); self.notify(title: AppText.text("安装包已准备好"), body: result.1.name + " " + result.1.version)
-                // Only downloaded app packages; imported files and Mac packages are not installed here.
-                if self.autoInstall, job.rawFormat == nil, job.protectedMacPackage != true, job.sourceURL != nil,
-                   !self.pendingAutoInstalls.contains(id) {
-                    self.pendingAutoInstalls.append(id)
+                self.persist()
+                // Only downloaded Apple Store iOS/iPadOS app packages auto-install; external URLs, imported files, Mac packages, and Apple TV IPAs require manual action.
+                let installs = self.autoInstall && job.canInstallOnCurrentDevice && job.protectedMacPackage != true && job.asset != nil
+                // Kept across launches only for the silent install, which iOS can interrupt.
+                if installs && self.silentInstall { self.markWaiting(id, true) }
+                if installs && self.silentInstall {
+                    self.installSilently(id)
+                } else {
+                    self.notify(title: AppText.text("安装包已准备好"), body: result.1.name + " " + result.1.version)
+                    if installs, !self.pendingAutoInstalls.contains(id) { self.pendingAutoInstalls.append(id) }
                 }
                 Task { await self.loadPackageIcons() }
             } catch is CancellationError {
@@ -900,6 +1514,8 @@ final class DownloadManager: NSObject, ObservableObject {
     private func fail(_ id: UUID, error: Error) {
         guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
         tasks.removeValue(forKey: id)
+        rowProgress.removeValue(forKey: id)
+        transferMetrics.removeValue(forKey: id)
         progressPublishedAt.removeValue(forKey: id)
         updateBackgroundTask()
         RequestFailureLog.record(nil, status: (error as? HTTPStatusError)?.code,
@@ -951,6 +1567,237 @@ final class DownloadManager: NSObject, ObservableObject {
         guard notifications else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
+    private enum RemovalAutoInstallState { case clear, cancelling, irreversible }
+
+    private func prepareAutoInstallForRemoval(ids: Set<UUID>) -> RemovalAutoInstallState {
+        pendingAutoInstalls.removeAll { ids.contains($0) }
+        silentQueue.removeAll { ids.contains($0) }
+        for id in ids { markWaiting(id, false) }
+        guard let active = autoInstalling, ids.contains(active.id) else { return .clear }
+        guard active.canCancel else { return .irreversible }
+        _ = cancelAutoInstall(active.id)
+        return autoInstalling?.id == active.id ? .cancelling : .clear
+    }
+
+    /// Cancels a queued or active automatic installation if still in a cancellable
+    /// stage (`connecting`/`uploading`). Returns `.irreversible` once handed to installd.
+    @discardableResult
+    func cancelAutoInstall(_ id: UUID? = nil) -> AutoInstallCancelOutcome {
+        var removedAny = false
+        if let id {
+            if pendingAutoInstalls.contains(id) { pendingAutoInstalls.removeAll { $0 == id }; removedAny = true }
+            if pendingExternalAutoInstalls.contains(where: { $0.id == id }) { pendingExternalAutoInstalls.removeAll { $0.id == id }; removedAny = true }
+            if silentQueue.contains(id) { silentQueue.removeAll { $0 == id }; removedAny = true }
+            if externalSilentTargets.removeValue(forKey: id) != nil { removedAny = true }
+            if waitsForSilentInstall(id) { markWaiting(id, false); removedAny = true }
+        } else {
+            if !pendingAutoInstalls.isEmpty || !pendingExternalAutoInstalls.isEmpty || !silentQueue.isEmpty || !externalSilentTargets.isEmpty || !waitingInstalls.isEmpty { removedAny = true }
+            pendingAutoInstalls.removeAll()
+            pendingExternalAutoInstalls.removeAll()
+            silentQueue.removeAll()
+            externalSilentTargets.removeAll()
+            waitingInstalls = []
+        }
+        guard let active = autoInstalling, id == nil || active.id == id else {
+            updateInstallKeepAlive()
+            if removedAny { autoInstallNotice = AppText.text("已取消自动安装") }
+            return removedAny ? .cancelled : .idle
+        }
+        guard active.canCancel else {
+            autoInstallNotice = AppText.text("已进入系统安装阶段，无法取消")
+            return .irreversible
+        }
+        silentCancelledIDs.insert(active.id)
+        markWaiting(active.id, false)
+        activeSilentAttemptTask?.cancel()
+        if id == nil || silentQueue.isEmpty { silentInstallTask?.cancel() }
+        NativeInstaller.cancel()
+        updateInstallKeepAlive()
+        return .cancelled
+    }
+
+    private final class AutoInstallProgressRelay: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastStage: AutoInstallStage?
+        private var lastFraction: Double = -1
+        private var lastSentAt: TimeInterval = 0
+
+        func accept(stage: AutoInstallStage, fraction: Double) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let now = ProcessInfo.processInfo.systemUptime
+            let stageChanged = lastStage != stage
+            let complete = fraction >= 0.999 && lastFraction < 0.999
+            let movedEnough = abs(fraction - lastFraction) >= 0.01 && now - lastSentAt >= 0.1
+            guard stageChanged || complete || movedEnough else { return false }
+            lastStage = stage
+            lastFraction = fraction
+            lastSentAt = now
+            return true
+        }
+    }
+
+    /// Hands a completed external IPA (e.g. TestFlight) into the same automatic-install
+    /// and notification pipeline used by App Store downloads.
+    func enqueueExternalAutoInstall(_ target: ExternalAutoInstallTarget) {
+        let name = target.job.userFacingTitle
+        let version = target.job.userFacingVersion
+        guard autoInstall else {
+            notify(title: AppText.text("安装包已准备好"), body: version.isEmpty ? name : (name + " " + version))
+            return
+        }
+        if silentInstall {
+            externalSilentTargets[target.id] = target
+            installSilently(target.id)
+        } else {
+            notify(title: AppText.text("安装包已准备好"), body: version.isEmpty ? name : (name + " " + version))
+            if !pendingExternalAutoInstalls.contains(where: { $0.fileURL == target.fileURL }) {
+                pendingExternalAutoInstalls.append(target)
+            }
+        }
+    }
+
+    func notifyExternalDownloadFailed(name: String, message: String) {
+        notify(title: AppText.text("下载任务失败"), body: AppText.text("\(name)：\(message)"))
+    }
+
+    func isExternalSilentInstallPending(fileURL: URL) -> Bool {
+        guard silentInstall else { return false }
+        let path = fileURL.standardizedFileURL.path
+        return externalSilentTargets.values.contains { $0.fileURL.standardizedFileURL.path == path }
+    }
+
+    /// Installs finished downloads one at a time through native installation,
+    /// without the install sheet. One that can't finish (no connection, iOS
+    /// ended the background time) gets the sheet when iPadn is open again.
+    private func installSilently(_ id: UUID) {
+        // Returning to the foreground resumes waiting installs. The active
+        // install has already left the queue, but must not be enqueued again.
+        guard autoInstalling?.id != id, !silentQueue.contains(id) else { return }
+        silentCancelledIDs.remove(id)
+        silentQueue.append(id)
+        guard !silentRunning else { return }
+        silentRunning = true
+        silentInstallTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.activeSilentAttemptTask = nil
+                self.silentRunning = false
+                self.silentInstallTask = nil
+            }
+            while !self.silentQueue.isEmpty {
+                let id = self.silentQueue.removeFirst()
+                let externalTarget = self.externalSilentTargets[id]
+                let resolved: (job: DownloadJob, file: URL)? = {
+                    if let externalTarget, FileManager.default.fileExists(atPath: externalTarget.fileURL.path) {
+                        return (externalTarget.job, externalTarget.fileURL)
+                    }
+                    if let job = self.jobs.first(where: { $0.id == id && $0.status == .completed }),
+                       let file = self.fileURL(job) {
+                        return (job, file)
+                    }
+                    return nil
+                }()
+                guard self.autoInstall, self.silentInstall, !self.silentCancelledIDs.contains(id),
+                      let (job, file) = resolved else {
+                    self.externalSilentTargets.removeValue(forKey: id)
+                    self.markWaiting(id, false); continue
+                }
+                let name = job.userFacingTitle
+                self.autoInstallNotice = AppText.text("正在自动安装 \(name)")
+                self.autoInstalled = nil
+                self.autoInstallFailed = nil
+                self.autoInstallCancelled = nil
+                self.autoInstalling = AutoInstallProgress(id: id, name: name, fraction: 0, canCancel: true, stage: .connecting)
+                if externalTarget == nil {
+                    self.inFlightAutoInstallID = id.uuidString
+                }
+                defer {
+                    if self.inFlightAutoInstallID == id.uuidString { self.inFlightAutoInstallID = nil }
+                    if self.autoInstalling?.id == id { self.autoInstalling = nil }
+                    self.activeSilentAttemptTask = nil
+                }
+                do {
+                    let relay = AutoInstallProgressRelay()
+                    let attemptTask = Task {
+                        try await NativeInstaller.install(package: file, bundleID: job.app.bundleID) { phase in
+                            // Sending the package is most of the wait; the system's own step follows.
+                            let stage: AutoInstallStage
+                            let fraction: Double
+                            switch phase {
+                            case .uploading(let done):
+                                stage = .uploading
+                                fraction = done * 0.7
+                            case .installing(let done):
+                                stage = .installing
+                                fraction = 0.7 + done * 0.3
+                            case .connecting:
+                                stage = .connecting
+                                fraction = 0
+                            }
+                            let cancellable = phase.isCancellable
+                            guard relay.accept(stage: stage, fraction: fraction) else { return }
+                            Task { @MainActor [weak self] in
+                                guard let self, var current = self.autoInstalling, current.id == id else { return }
+                                // Keep stage progression monotonic across concurrent MainActor hops.
+                                if stage.rawValue >= current.stage.rawValue {
+                                    current.stage = stage
+                                    current.fraction = max(stage == current.stage ? current.fraction : 0, fraction)
+                                    current.canCancel = cancellable
+                                    self.autoInstalling = current
+                                }
+                            }
+                        }
+                    }
+                    self.activeSilentAttemptTask = attemptTask
+                    _ = try await attemptTask.value
+                    self.externalSilentTargets.removeValue(forKey: id)
+                    self.markWaiting(id, false)
+                    self.silentCancelledIDs.remove(id)
+                    externalTarget?.onInstalled?()
+                    self.autoInstalled = name
+                    self.autoInstallNotice = AppText.text("已自动安装 \(name)")
+                    self.notify(title: AppText.text("已自动安装"), body: name)
+                } catch is CancellationError {
+                    self.externalSilentTargets.removeValue(forKey: id)
+                    self.markWaiting(id, false)
+                    self.silentCancelledIDs.remove(id)
+                    self.pendingAutoInstalls.removeAll { $0 == id }
+                    self.pendingExternalAutoInstalls.removeAll { $0.id == id }
+                    self.autoInstallFailed = nil
+                    self.autoInstallCancelled = name
+                    self.autoInstallNotice = AppText.text("已取消自动安装 \(name)")
+                    InstallLog.shared.add("silent install cancelled: \(name)")
+                } catch {
+                    self.externalSilentTargets.removeValue(forKey: id)
+                    self.silentCancelledIDs.remove(id)
+                    self.autoInstallNotice = nil
+                    self.autoInstallFailed = name
+                    InstallLog.shared.add("silent install not finished: \(error.localizedDescription.prefix(160))")
+                    if UIApplication.shared.applicationState == .active, self.autoInstall {
+                        // In front and still failing (e.g. LocalDevVPN not connected): the sheet explains.
+                        self.markWaiting(id, false)
+                        if let externalTarget {
+                            if !self.pendingExternalAutoInstalls.contains(where: { $0.id == externalTarget.id }) {
+                                self.pendingExternalAutoInstalls.append(externalTarget)
+                            }
+                        } else if !self.pendingAutoInstalls.contains(id) {
+                            self.pendingAutoInstalls.append(id)
+                        }
+                    } else {
+                        // In the background iOS may simply have run out of time: retried when iPadn is back.
+                        if let externalTarget {
+                            if !self.pendingExternalAutoInstalls.contains(where: { $0.id == externalTarget.id }) {
+                                self.pendingExternalAutoInstalls.append(externalTarget)
+                            }
+                        }
+                        self.notify(title: AppText.text("自动安装未完成"), body: AppText.text("打开 iPadn 继续安装 \(name)"))
+                    }
+                }
+            }
+        }
+    }
+
     private func notify(title: String, body: String) {
         guard notifications else { return }
         let content = UNMutableNotificationContent(); content.title = title; content.body = body; content.sound = .default
@@ -1028,7 +1875,8 @@ extension DownloadManager: URLSessionDownloadDelegate {
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask,
                                willPerformHTTPRedirection response: HTTPURLResponse,
                                newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, url.scheme == "https", url.host != nil,
+        guard let url = request.url, url.scheme == "https",
+              let host = url.host, !host.isEmpty, !Self.isLoopbackHost(host),
               url.user == nil, url.password == nil else { completionHandler(nil); return }
         completionHandler(request)
     }
@@ -1095,18 +1943,23 @@ extension DownloadManager: URLSessionDownloadDelegate {
                       self.accepts(downloadTask, id: id, restoredDelivery: restoredDelivery) else { return }
                 do {
                     let destination = LocalResources.stagingURL(id)
-                    try? FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if FileManager.default.fileExists(atPath: destination.path) { try FileManager.default.removeItem(at: destination) }
-                    do {
-                        try FileManager.default.moveItem(at: received, to: destination)
-                    } catch {
-                        try FileManager.default.copyItem(at: received, to: destination)
-                        try? FileManager.default.removeItem(at: received)
-                    }
+                    try await Task.detached(priority: .userInitiated) {
+                        let fm = FileManager()
+                        try? fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+                        do {
+                            try fm.moveItem(at: received, to: destination)
+                        } catch {
+                            try fm.copyItem(at: received, to: destination)
+                            try? fm.removeItem(at: received)
+                        }
+                    }.value
                 } catch { self.fail(id, error: error); return }
+                guard let updatedIndex = self.jobs.firstIndex(where: { $0.id == id }),
+                      [.running, .pausing, .paused, .queued].contains(self.jobs[updatedIndex].status) else { return }
                 self.tasks.removeValue(forKey: id)
                 self.progressPublishedAt.removeValue(forKey: id)
-                self.jobs[index].status = .processing; self.persist(); self.schedule(); self.process(id)
+                self.jobs[updatedIndex].status = .processing; self.persist(); self.schedule(); self.process(id)
             }
         } catch {
             try? FileManager.default.removeItem(at: received)
@@ -1130,8 +1983,10 @@ extension DownloadManager: URLSessionDownloadDelegate {
             return
         }
         guard let error = error as NSError?, let value = task.taskDescription, let id = UUID(uuidString: value) else { return }
+        deliveries.begin()
         let resume = error.userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         Task { @MainActor in
+            defer { self.deliveries.end(); self.finishBackgroundIfReady() }
             let restoredDelivery = (self.loadingJobs || self.restoring) && session.configuration.identifier == Self.sessionID
             await self.startupTask?.value
             guard let job = self.jobs.first(where: { $0.id == id }), job.status != .completed && job.status != .processing else { return }

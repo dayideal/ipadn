@@ -11,9 +11,19 @@ final class InstallationTests: XCTestCase {
         AppText.locale = Locale(identifier: "zh-Hans")
     }
 
+    func testInstallationHelpURLPreservesReadmeAnchor() throws {
+        let url = try XCTUnwrap(InstallationSettingsView.helpURL)
+        let components = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(components.scheme, "https")
+        XCTAssertEqual(components.host, "github.com")
+        XCTAssertEqual(components.path, "/mengangs/ipadn")
+        XCTAssertEqual(components.fragment, "安装下载的应用")
+        XCTAssertTrue(url.absoluteString.utf8.allSatisfy { $0 < 128 })
+    }
+
     func testLocalManifestIsRealPlistAndPreservesURLAndUnicode() throws {
         let app = StoreApp(id: "1", name: "应用 & <测试>", bundleID: "test.app", version: "1.2")
-        let package = URL(string: "https://127.0.0.1:4567/token/测试.ipa")!
+        let package = try XCTUnwrap(URL(string: "https://127.0.0.1:4567/token/%E6%B5%8B%E8%AF%95.ipa"))
         let manifest = try ManifestBuilder.manifest(app: app, packageURL: package)
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: manifest, options: [], format: nil) as? [String: Any])
         let items = try XCTUnwrap(plist["items"] as? [[String: Any]])
@@ -211,6 +221,31 @@ final class InstallationTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(ToolSettings.self, from: custom).localInstallHost, "install.example.com")
         XCTAssertNoThrow(try ManifestBuilder.localHost(ManifestBuilder.defaultLocalHost))
         XCTAssertTrue(ManifestBuilder.addresses(of: "127.0.0.1").contains("127.0.0.1"))
+    }
+    func testLoopbackHostCacheHitsExpiresAndInvalidates() {
+        let cache = ManifestBuilder.LoopbackHostCache(ttl: 30)
+        let key = ManifestBuilder.LoopbackHostCache.Key(hosts: ["ipadn.localtest.me"], proxied: false)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        cache.store("ipadn.localtest.me", for: key, now: t0)
+        XCTAssertEqual(cache.freshHost(for: key, now: t0.addingTimeInterval(15)), "ipadn.localtest.me")
+        XCTAssertNil(cache.freshHost(for: key, now: t0.addingTimeInterval(30)), "Expired cache must re-probe")
+
+        // Negative results are never cached.
+        cache.store(nil, for: key, now: t0)
+        XCTAssertNil(cache.freshHost(for: key, now: t0))
+
+        cache.store("ipadn.localtest.me", for: key, now: t0)
+        cache.invalidate()
+        XCTAssertNil(cache.freshHost(for: key, now: t0.addingTimeInterval(1)))
+    }
+    func testLoopbackHostConcurrentLookupResolvesConsistentResult() async {
+        ManifestBuilder.invalidateLoopbackHostCache()
+        async let a = ManifestBuilder.firstLoopbackHost(["ipadn-test.invalid", "127.0.0.1"], proxied: false)
+        async let b = ManifestBuilder.firstLoopbackHost(["ipadn-test.invalid", "127.0.0.1"], proxied: false)
+        let results = await (a, b)
+        XCTAssertEqual(results.0, "127.0.0.1")
+        XCTAssertEqual(results.1, "127.0.0.1")
     }
     private func fixture() throws -> InstallationCertificate.Identity {
         let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "localhost-test-only", withExtension: "p12"))
